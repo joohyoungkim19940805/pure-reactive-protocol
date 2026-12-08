@@ -114,6 +114,10 @@ export class WebTransportTransport implements ReactiveTransport {
                 if (result.done) break;
                 for (const frame of decoder.push(result.value)) await incoming.pushWait(frame);
               }
+              if (!laneClosed) {
+                try { decoder.finish(); }
+                catch (error) { incoming.end(error); return; }
+              }
               incoming.end();
             } catch (error) {
               incoming.end(error, true);

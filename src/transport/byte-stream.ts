@@ -55,6 +55,7 @@ export class ByteStreamTransport implements ReactiveTransport {
             if (result.done) break;
             for (const frame of decoder.push(result.value)) await incoming!.pushWait(frame);
           }
+          if (!didClose) decoder.finish();
           incoming!.end();
           if (!didClose) closed.resolve({ reason: "stream-complete" });
         } catch (error) {

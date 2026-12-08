@@ -45,8 +45,20 @@ export class NodeDuplexTransport implements ReactiveTransport {
           stream.destroy();
         });
       });
-      stream.once("end", () => { void processing.finally(() => incoming?.end()); });
-      stream.once("close", () => { void processing.finally(() => { incoming?.end(); closed.resolve({ reason: didClose ? "local-close" : "remote-close" }); }); });
+      const finishRead = () => processing.then(() => {
+        try {
+          if (!didClose) decoder.finish();
+          incoming!.end();
+        } catch (error) {
+          incoming!.end(error);
+          closed.resolve({ error });
+          stream.destroy();
+        }
+      });
+      stream.once("end", finishRead);
+      stream.once("close", () => {
+        void finishRead().then(() => closed.resolve({ reason: didClose ? "local-close" : "remote-close" }));
+      });
       stream.once("error", (error) => { incoming?.end(error, true); closed.resolve({ error }); });
       stream.resume();
       return incoming;

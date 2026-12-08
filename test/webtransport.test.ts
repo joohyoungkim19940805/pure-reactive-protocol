@@ -1,8 +1,15 @@
 import { describe, expect, it } from "vitest";
+import { PassThrough } from "node:stream";
+import { NodeDuplexTransport } from "../src/node/duplex";
+import { RSocketNodeDuplexTransport } from "../src/compatibility/rsocket-v1/node";
+import { ByteStreamTransport } from "../src/transport/byte-stream";
+import { RSocketByteStreamTransport } from "../src/compatibility/rsocket-v1/transport";
+import { RSocketProtocolError } from "../src/compatibility/rsocket-v1/codec";
+import { ProtocolViolationError } from "../src/core/errors";
 import { RSocketWebTransportTransport } from "../src/compatibility/rsocket-v1/webtransport";
-import { RSocketLengthPrefixedDecoder } from "../src/compatibility/rsocket-v1/framing";
+import { encodeRSocketLengthPrefixedFrame, RSocketLengthPrefixedDecoder } from "../src/compatibility/rsocket-v1/framing";
 import { BEST_EFFORT_UNORDERED_LANE, RELIABLE_ORDERED_LANE } from "../src/transport/types";
-import { LengthPrefixedFrameDecoder } from "../src/transport/framing";
+import { encodeLengthPrefixedFrame, LengthPrefixedFrameDecoder } from "../src/transport/framing";
 import { WebTransportTransport } from "../src/transport/webtransport";
 
 class MockWebTransport {
@@ -33,11 +40,93 @@ class MockWebTransport {
   }
 
   push(chunk: Uint8Array): void { this.controller.enqueue(chunk); }
+  finishIncoming(): void { this.controller.close(); }
   pushDatagram(chunk: Uint8Array): void { this.datagramController.enqueue(chunk); }
   close(closeInfo?: WebTransportCloseInfo): void { this.closeInfo = closeInfo; }
 }
 
 const mockCtor = MockWebTransport as unknown as typeof WebTransport;
+
+describe.each([
+  { name: "PRP", Decoder: LengthPrefixedFrameDecoder, encode: encodeLengthPrefixedFrame, ErrorType: ProtocolViolationError },
+  { name: "RSocket", Decoder: RSocketLengthPrefixedDecoder, encode: encodeRSocketLengthPrefixedFrame, ErrorType: RSocketProtocolError }
+])("$name decoder EOF", ({ Decoder, encode, ErrorType }) => {
+  it("accepts empty and complete streams and rejects a partial prefix or body at every offset", () => {
+    const encoded = encode(Uint8Array.of(1, 2, 3, 4));
+    for (let length = 0; length <= encoded.length; length++) {
+      const decoder = new Decoder();
+      for (const byte of encoded.subarray(0, length)) decoder.push(Uint8Array.of(byte));
+      if (length === 0 || length === encoded.length) expect(() => decoder.finish()).not.toThrow();
+      else expect(() => decoder.finish()).toThrow(ErrorType);
+    }
+  });
+});
+
+const webStreams = async (rsocket: boolean) => {
+  let controller!: ReadableStreamDefaultController<Uint8Array>;
+  const readable = new ReadableStream<Uint8Array>({ start(c) { controller = c; } });
+  const Transport = rsocket ? RSocketByteStreamTransport : ByteStreamTransport;
+  const connection = await Transport.from({ readable, writable: new WritableStream() }, { id: "test" }).connect();
+  return { connection, push: (chunk: Uint8Array) => controller.enqueue(chunk), end: () => controller.close() };
+};
+
+const nodeStreams = async (rsocket: boolean) => {
+  const stream = new PassThrough();
+  const Transport = rsocket ? RSocketNodeDuplexTransport : NodeDuplexTransport;
+  const connection = await Transport.from(stream, { id: "test" }).connect();
+  return { connection, push: (chunk: Uint8Array) => stream.write(chunk), end: () => stream.end() };
+};
+
+const webTransport = async (rsocket: boolean) => {
+  const Transport = rsocket ? RSocketWebTransportTransport : WebTransportTransport;
+  const connection = await new Transport("https://localhost/prp", { webTransportCtor: mockCtor }).connect();
+  const endpoint = MockWebTransport.last!;
+  return { connection, push: (chunk: Uint8Array) => endpoint.push(chunk), end: () => endpoint.finishIncoming() };
+};
+
+describe.each([
+  { name: "Web Streams", open: webStreams }, { name: "Node duplex", open: nodeStreams }, { name: "WebTransport", open: webTransport }
+])("$name framed input", ({ open }) => {
+  describe.each([
+    { name: "PRP", rsocket: false, encode: encodeLengthPrefixedFrame, ErrorType: ProtocolViolationError },
+    { name: "RSocket", rsocket: true, encode: encodeRSocketLengthPrefixedFrame, ErrorType: RSocketProtocolError }
+  ])("$name", ({ rsocket, encode, ErrorType }) => {
+    const data = Uint8Array.of(1, 2, 3);
+    const frame = encode(data);
+
+    it("delivers a complete frame before reporting a truncated next frame", async () => {
+      const { connection, push, end } = await open(rsocket);
+      const lane = await connection.openLane();
+      const input = lane.incoming[Symbol.asyncIterator]();
+      push(Uint8Array.from([...frame, ...frame.subarray(0, -data.length)]));
+      end();
+      await expect(input.next()).resolves.toEqual({ value: data, done: false });
+      await expect(input.next()).rejects.toBeInstanceOf(ErrorType);
+      await connection.close();
+    });
+
+    it("completes normally at a frame boundary", async () => {
+      const { connection, push, end } = await open(rsocket);
+      const lane = await connection.openLane();
+      const input = lane.incoming[Symbol.asyncIterator]();
+      push(frame);
+      end();
+      await expect(input.next()).resolves.toEqual({ value: data, done: false });
+      await expect(input.next()).resolves.toMatchObject({ done: true });
+      await connection.close();
+    });
+
+    it("keeps local cancellation clean with a pending partial frame", async () => {
+      const { connection, push } = await open(rsocket);
+      const lane = await connection.openLane();
+      const input = lane.incoming[Symbol.asyncIterator]();
+      push(Uint8Array.from([...frame, ...frame.subarray(0, -1)]));
+      await expect(input.next()).resolves.toEqual({ value: data, done: false });
+      await connection.close(undefined, "cancelled");
+      await expect(input.next()).resolves.toMatchObject({ done: true });
+    });
+  });
+});
 
 describe("WebTransport carriers", () => {
   it("uses PRP unsigned 32-bit framing without claiming native multiplexing", async () => {

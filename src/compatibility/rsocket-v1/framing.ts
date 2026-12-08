@@ -23,6 +23,10 @@ export class RSocketLengthPrefixedDecoder {
     }
   }
 
+  finish(): void {
+    if (this.prefixBytes !== 0 || this.frame !== undefined) throw new RSocketProtocolError("Truncated RSocket length-prefixed frame.");
+  }
+
   push(chunk: Uint8Array): Uint8Array[] {
     const frames: Uint8Array[] = [];
     let offset = 0;

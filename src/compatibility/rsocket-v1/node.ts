@@ -47,8 +47,20 @@ export class RSocketNodeDuplexTransport implements ReactiveTransport {
           queue!.end(error, true); closed.resolve({ error }); stream.destroy();
         });
       });
-      stream.once("end", () => { void processing.finally(() => queue?.end()); });
-      stream.once("close", () => { void processing.finally(() => { queue?.end(); closed.resolve({ reason: didClose ? "local-close" : "remote-close" }); }); });
+      const finishRead = () => processing.then(() => {
+        try {
+          if (!didClose) decoder.finish();
+          queue!.end();
+        } catch (error) {
+          queue!.end(error);
+          closed.resolve({ error });
+          stream.destroy();
+        }
+      });
+      stream.once("end", finishRead);
+      stream.once("close", () => {
+        void finishRead().then(() => closed.resolve({ reason: didClose ? "local-close" : "remote-close" }));
+      });
       stream.once("error", (error) => { queue?.end(error, true); closed.resolve({ error }); });
       stream.resume();
       return queue;

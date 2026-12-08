@@ -34,10 +34,10 @@ export class RSocketByteStreamTransport implements ReactiveTransport {
     let didClose = false;
     let queue: IncomingFrameQueue | undefined;
 
-    const finish = async (event: TransportCloseEvent): Promise<void> => {
+    const finish = async (event: TransportCloseEvent, discardFrames = event.error !== undefined): Promise<void> => {
       if (didClose) return;
       didClose = true;
-      queue?.end(event.error, event.error !== undefined);
+      queue?.end(event.error, discardFrames);
       closed.resolve(event);
       await Promise.allSettled([reader.cancel(), writer.close(), Promise.resolve(endpoint.close?.(event.reason))]);
     };
@@ -62,7 +62,13 @@ export class RSocketByteStreamTransport implements ReactiveTransport {
                 await queue!.pushWait(frame);
               }
             }
-            if (!didClose) { queue!.end(); closed.resolve({ reason: "remote-close" }); didClose = true; }
+            if (!didClose) {
+              try { decoder.finish(); }
+              catch (error) { await finish({ error }, false); return; }
+              queue!.end();
+              closed.resolve({ reason: "remote-close" });
+              didClose = true;
+            }
           } catch (error) { await finish({ error }); }
         })();
         return {
