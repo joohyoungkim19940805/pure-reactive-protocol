@@ -75,7 +75,7 @@ export class WebTransportTransport implements ReactiveTransport {
 
     let reliableClaimed = false;
     let datagramClaimed = false;
-    let didClose = false;
+    const connectionShutdown = new AbortController();
     let reliableLane: TransportLane | undefined;
     let datagramLane: TransportLane | undefined;
 
@@ -97,12 +97,20 @@ export class WebTransportTransport implements ReactiveTransport {
         return isReliableOrdered(requirements) || (hasNativeDatagrams && isBestEffortUnordered(requirements));
       },
       async openLane(requirements = RELIABLE_ORDERED_LANE): Promise<TransportLane> {
-        if (didClose) throw new Error("WebTransport connection is closed.");
+        if (connectionShutdown.signal.aborted) throw connectionShutdown.signal.reason;
         if (isReliableOrdered(requirements)) {
           if (reliableClaimed) throw new Error("WebTransport connection exposes one PRP reliable lane.");
           reliableClaimed = true;
-          const stream = await transport.createBidirectionalStream();
-          if (didClose) throw new Error("WebTransport connection is closed.");
+          const opening = transport.createBidirectionalStream().then(stream => {
+            if (connectionShutdown.signal.aborted) {
+              void stream.readable.cancel(connectionShutdown.signal.reason).catch(() => {});
+              void stream.writable.abort(connectionShutdown.signal.reason).catch(() => {});
+              throw connectionShutdown.signal.reason;
+            }
+            return stream;
+          });
+          const stream = await waitWithAbort(opening, connectionShutdown.signal);
+          if (connectionShutdown.signal.aborted) throw connectionShutdown.signal.reason;
           const reader = stream.readable.getReader();
           const writer = stream.writable.getWriter();
           const maxFrameBytes = requirements.maxFrameBytes ?? DEFAULT_PROTOCOL_LIMITS.maxFrameBytes;
@@ -202,8 +210,8 @@ export class WebTransportTransport implements ReactiveTransport {
         throw new TypeError("WebTransport supports PRP reliable/ordered and best-effort/unordered lanes only.");
       },
       async close(code, reason): Promise<void> {
-        if (didClose) return;
-        didClose = true;
+        if (connectionShutdown.signal.aborted) return;
+        connectionShutdown.abort(new Error("WebTransport connection is closed."));
         await Promise.allSettled([
           Promise.resolve(reliableLane?.close(reason)),
           Promise.resolve(datagramLane?.close(reason))

@@ -1,4 +1,6 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { connect } from "../src/core/session";
+import { deferred } from "../src/core/async-queue";
 import { PassThrough } from "node:stream";
 import { NodeDuplexTransport } from "../src/node/duplex";
 import { RSocketNodeDuplexTransport } from "../src/compatibility/rsocket-v1/node";
@@ -198,6 +200,33 @@ describe("WebTransport carriers", () => {
 });
 
 describe("native WebTransport shutdown", () => {
+  it("aborts a native attachment while its first stream is opening and releases a late stream", async () => {
+    const started = deferred<void>();
+    const opening = deferred<WebTransportBidirectionalStream>();
+    const cancelled = deferred<void>();
+    const aborted = deferred<void>();
+    const closed = vi.fn();
+    class PendingStream extends MockWebTransport {
+      override createBidirectionalStream() { started.resolve(); return opening.promise; }
+      override close() { closed(); }
+    }
+    const controller = new AbortController();
+    const session = connect(new WebTransportTransport("https://localhost/prp", {
+      webTransportCtor: PendingStream as unknown as typeof WebTransport
+    }), { signal: controller.signal });
+    await started.promise;
+    const reason = new Error("cancel stream creation");
+    controller.abort(reason);
+    await expect(session).rejects.toBe(reason);
+    expect(closed).toHaveBeenCalledTimes(1);
+    opening.resolve({
+      readable: new ReadableStream({ cancel: () => cancelled.resolve() }),
+      writable: new WritableStream({ abort: () => aborted.resolve() })
+    });
+    await Promise.all([cancelled.promise, aborted.promise]);
+    expect(closed).toHaveBeenCalledTimes(1);
+  });
+
   it.each([RELIABLE_ORDERED_LANE, BEST_EFFORT_UNORDERED_LANE])(
     "closes the carrier and settles a pending $reliability write", async (requirements) => {
       let started!: () => void;
