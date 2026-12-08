@@ -57,3 +57,17 @@ export class AsyncQueue<T> implements AsyncIterable<T> {
     return { next: () => this.next() };
   }
 }
+
+export const waitWithAbort = async <T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> => {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    void promise.catch(() => {});
+    throw signal.reason;
+  }
+  let rejectAbort!: (reason?: unknown) => void;
+  const aborted = new Promise<never>((_resolve, reject) => { rejectAbort = reject; });
+  const listener = () => rejectAbort(signal.reason);
+  signal.addEventListener("abort", listener, { once: true });
+  try { return await Promise.race([promise, aborted]); }
+  finally { signal.removeEventListener("abort", listener); }
+};

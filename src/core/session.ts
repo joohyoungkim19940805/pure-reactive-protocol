@@ -1,4 +1,4 @@
-import { AsyncQueue, deferred, type Deferred } from "./async-queue";
+import { AsyncQueue, deferred, waitWithAbort, type Deferred } from "./async-queue";
 import { attribute, attributeTextStrict, attributesById, firstAttribute, strictText, type ProtocolAttribute } from "./attributes";
 import {
   CapabilitySet,
@@ -83,6 +83,7 @@ export interface ReactiveSession extends AsyncIterable<ReactiveStream> {
   signal(attributes?: readonly ProtocolAttribute[], payload?: Uint8Array): Promise<void>;
   /** Best-effort/unordered send. Resolution means accepted by the carrier, not delivered or acknowledged. */
   sendDatagram(data: Uint8Array): Promise<void>;
+  /** Flush the native CLOSE frame up to the runtime closeTimeoutMs, then release the carrier and outstanding writes. */
   close(reason?: string): Promise<void>;
 }
 
@@ -168,19 +169,6 @@ const boundedErrorPayload = (message: string): Uint8Array => {
   const output = new Uint8Array(MAX_ERROR_REASON_BYTES);
   const { written } = encoder.encodeInto(message, output);
   return output.slice(0, written);
-};
-
-const abortError = (signal: AbortSignal): unknown => signal.reason ?? Object.assign(new Error("Aborted"), { name: "AbortError" });
-
-const waitWithAbort = async <T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> => {
-  if (!signal) return promise;
-  if (signal.aborted) throw abortError(signal);
-  let rejectAbort!: (reason?: unknown) => void;
-  const aborted = new Promise<never>((_resolve, reject) => { rejectAbort = reject; });
-  const listener = () => rejectAbort(abortError(signal));
-  signal.addEventListener("abort", listener, { once: true });
-  try { return await Promise.race([promise, aborted]); }
-  finally { signal.removeEventListener("abort", listener); }
 };
 
 const remoteDiagnostic = (frame: ProtocolFrame, fallbackMessage: string, fallbackCode: string): PureReactiveProtocolError => {
@@ -359,6 +347,8 @@ class ReactiveSessionImpl implements ReactiveSession {
   private highestRemoteStreamId = 0n;
   private outgoingSequence = 1n;
   private expectedIncomingSequence = 1n;
+  private readonly writeAbort = new AbortController();
+  private closing?: Promise<void>;
   private writeTail: Promise<void> = Promise.resolve();
   private openTail: Promise<void> = Promise.resolve();
   private sessionState: SessionState = "idle";
@@ -571,24 +561,34 @@ class ReactiveSessionImpl implements ReactiveSession {
     }
     const maxFrameBytes = lane.maxFrameBytes ?? maxPayloadBytes + PRP_DATAGRAM_HEADER_BYTES;
     try {
-      await lane.write(encodeDatagram(data.slice(), maxFrameBytes, this.negotiated.has(CORE_COMPACT_FRAMES_CAPABILITY_ID)));
+      const frame = encodeDatagram(data.slice(), maxFrameBytes, this.negotiated.has(CORE_COMPACT_FRAMES_CAPABILITY_ID));
+      await waitWithAbort(lane.write(frame), this.writeAbort.signal);
     } catch (error) {
       this.disableDatagramLane(lane);
       throw error;
     }
   }
 
-  async close(reason = "closed"): Promise<void> {
+  close(reason = "closed"): Promise<void> {
+    return this.closing ??= this.closeGracefully(reason);
+  }
+
+  private async closeGracefully(reason: string): Promise<void> {
     if (this.sessionState === "closed") return;
     if (this.sessionState === "ready" && this.lane) {
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const deadline = new Promise<void>((resolve) => { timer = setTimeout(resolve, this.runtime.closeTimeoutMs); });
       try {
-        await this.writeFrame({
+        const sendClose = this.writeFrame({
           kind: FrameKind.CLOSE,
           streamId: 0n,
           ...(reason ? { payload: boundedErrorPayload(reason) } : {})
+        }).catch(async () => {
+          if (this.sessionState === "ready") await this.writeFrame({ kind: FrameKind.CLOSE, streamId: 0n }).catch(() => {});
         });
-      } catch {
-        if (this.sessionState === "ready") await this.writeFrame({ kind: FrameKind.CLOSE, streamId: 0n }).catch(() => {});
+        await Promise.race([sendClose, deadline]);
+      } finally {
+        clearTimeout(timer);
       }
     }
     await this.finishClosed(reason);
@@ -735,7 +735,7 @@ class ReactiveSessionImpl implements ReactiveSession {
       ? encodeCompactFrame(complete, this.outboundLimits)
       : encodeFrame(complete, bootstrapFrame ? BOOTSTRAP_PROTOCOL_LIMITS : this.outboundLimits);
     try {
-      await this.lane.write(encoded);
+      await waitWithAbort(this.lane.write(encoded), this.writeAbort.signal);
       this.outgoingSequence += 1n;
     } catch (cause) {
       const error = cause instanceof PureReactiveProtocolError
@@ -1280,10 +1280,11 @@ class ReactiveSessionImpl implements ReactiveSession {
     this.remoteMaxInboundDatagramBytes = 0;
     this.connection = undefined;
     this.transition("closed");
-    await this.disposeExtensions();
+    this.writeAbort.abort(failure);
     void Promise.resolve(lane?.close(reason)).catch(() => {});
     void Promise.resolve(datagramLane?.close(reason)).catch(() => {});
     void Promise.resolve(connection?.close(undefined, reason)).catch(() => {});
+    await this.disposeExtensions();
   }
 
   private detach(error?: unknown): void {
@@ -1306,6 +1307,7 @@ class ReactiveSessionImpl implements ReactiveSession {
     this.remoteMaxInboundDatagramBytes = 0;
     this.connection = undefined;
     this.transition("detached");
+    this.writeAbort.abort(failure);
     void this.disposeExtensions();
     void Promise.resolve(lane?.close("detached")).catch(() => {});
     void Promise.resolve(datagramLane?.close("detached")).catch(() => {});

@@ -196,3 +196,35 @@ describe("WebTransport carriers", () => {
     expect(MockWebTransport.last?.closeInfo).toEqual({ reason: "connection failed" });
   });
 });
+
+describe("native WebTransport shutdown", () => {
+  it.each([RELIABLE_ORDERED_LANE, BEST_EFFORT_UNORDERED_LANE])(
+    "closes the carrier and settles a pending $reliability write", async (requirements) => {
+      let started!: () => void;
+      const pending = new Promise<void>((resolve) => { started = resolve; });
+      let closeCount = 0;
+      class BackpressuredTransport extends MockWebTransport {
+        private readonly blocked = new WritableStream<Uint8Array>({
+          write: () => { started(); return new Promise<void>(() => {}); }
+        });
+        constructor(url: string) {
+          super(url);
+          Object.assign(this.datagrams, { writable: this.blocked });
+        }
+        override async createBidirectionalStream() {
+          return { readable: new ReadableStream<Uint8Array>(), writable: this.blocked };
+        }
+        override close(info?: WebTransportCloseInfo) { closeCount++; super.close(info); }
+      }
+      const connection = await new WebTransportTransport("https://localhost/prp", {
+        webTransportCtor: BackpressuredTransport as unknown as typeof WebTransport
+      }).connect();
+      const lane = await connection.openLane(requirements);
+      const write = expect(lane.write(Uint8Array.of(1))).rejects.toThrow("finished");
+      await pending;
+      await Promise.all([connection.close(undefined, "finished"), connection.close(), write]);
+      expect(closeCount).toBe(1);
+      await expect(connection.openLane(requirements)).rejects.toThrow("closed");
+    }
+  );
+});

@@ -17,6 +17,8 @@ export interface RuntimeOptions {
   readonly policy?: CapabilityPolicy;
   readonly limits?: Partial<ProtocolLimits>;
   readonly handshakeTimeoutMs?: number;
+  /** Maximum time to drain queued writes and send the native CLOSE frame. Defaults to 1000 ms. */
+  readonly closeTimeoutMs?: number;
   readonly liveness?: LivenessOptions;
   /** Native PRP best-effort datagrams. Enabled by default when the carrier exposes a matching lane. */
   readonly datagrams?: DatagramOptions | false;
@@ -32,6 +34,7 @@ export class ProtocolRuntime {
   readonly limits: Readonly<ProtocolLimits>;
   readonly extensions: readonly ProtocolExtension[];
   readonly handshakeTimeoutMs: number;
+  readonly closeTimeoutMs: number;
   readonly liveness: Readonly<ResolvedLivenessOptions>;
   readonly datagrams: Readonly<ResolvedDatagramOptions> | undefined;
   readonly compactFrames: boolean;
@@ -44,6 +47,10 @@ export class ProtocolRuntime {
     this.handshakeTimeoutMs = options.handshakeTimeoutMs ?? DEFAULT_HANDSHAKE_TIMEOUT_MS;
     if (!Number.isSafeInteger(this.handshakeTimeoutMs) || this.handshakeTimeoutMs <= 0) {
       throw new RangeError("handshakeTimeoutMs must be a positive safe integer.");
+    }
+    this.closeTimeoutMs = options.closeTimeoutMs ?? 1_000;
+    if (!Number.isSafeInteger(this.closeTimeoutMs) || this.closeTimeoutMs <= 0 || this.closeTimeoutMs > 0x7fffffff) {
+      throw new RangeError("closeTimeoutMs must be a positive 32-bit timer interval.");
     }
     const baseCapabilities = BASE_CAPABILITIES.map((capability) => {
       if (capability.id === CORE_LIMITS_CAPABILITY_ID) return Object.freeze({ ...capability, parameters: encodePeerProtocolLimits(this.limits) });

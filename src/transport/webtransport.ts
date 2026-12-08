@@ -1,4 +1,4 @@
-import { deferred } from "../core/async-queue";
+import { deferred, waitWithAbort } from "../core/async-queue";
 import { DEFAULT_PROTOCOL_LIMITS } from "../core/limits";
 import { TransportUnavailableError } from "../core/errors";
 import { encodeLengthPrefixedFrame, LengthPrefixedFrameDecoder } from "./framing";
@@ -42,6 +42,7 @@ export class WebTransportTransport implements ReactiveTransport {
     if (signal?.aborted) throw abortError(signal);
 
     const transport = new WebTransportCtor(this.url, this.options.options);
+    void transport.closed.catch(() => {});
     let rejectAbort!: (reason?: unknown) => void;
     const abortedPromise = new Promise<never>((_resolve, reject) => { rejectAbort = reject; });
     const aborted = () => {
@@ -96,25 +97,27 @@ export class WebTransportTransport implements ReactiveTransport {
         return isReliableOrdered(requirements) || (hasNativeDatagrams && isBestEffortUnordered(requirements));
       },
       async openLane(requirements = RELIABLE_ORDERED_LANE): Promise<TransportLane> {
+        if (didClose) throw new Error("WebTransport connection is closed.");
         if (isReliableOrdered(requirements)) {
           if (reliableClaimed) throw new Error("WebTransport connection exposes one PRP reliable lane.");
           reliableClaimed = true;
           const stream = await transport.createBidirectionalStream();
+          if (didClose) throw new Error("WebTransport connection is closed.");
           const reader = stream.readable.getReader();
           const writer = stream.writable.getWriter();
           const maxFrameBytes = requirements.maxFrameBytes ?? DEFAULT_PROTOCOL_LIMITS.maxFrameBytes;
           const incoming = new IncomingFrameQueue(maxFrameBytes);
           const decoder = new LengthPrefixedFrameDecoder(maxFrameBytes);
-          let laneClosed = false;
+          const shutdown = new AbortController();
 
           void (async () => {
             try {
-              while (!laneClosed) {
+              while (!shutdown.signal.aborted) {
                 const result = await reader.read();
                 if (result.done) break;
                 for (const frame of decoder.push(result.value)) await incoming.pushWait(frame);
               }
-              if (!laneClosed) {
+              if (!shutdown.signal.aborted) {
                 try { decoder.finish(); }
                 catch (error) { incoming.end(error); return; }
               }
@@ -131,15 +134,15 @@ export class WebTransportTransport implements ReactiveTransport {
             maxFrameBytes,
             incoming,
             async write(frame): Promise<void> {
-              if (laneClosed) throw new Error("WebTransport reliable lane is closed.");
-              await writer.write(encodeLengthPrefixedFrame(frame));
+              if (shutdown.signal.aborted) throw new Error("WebTransport reliable lane is closed.");
+              await waitWithAbort(writer.write(encodeLengthPrefixedFrame(frame)), shutdown.signal);
             },
             async close(reason): Promise<void> {
-              if (laneClosed) return;
-              laneClosed = true;
+              if (shutdown.signal.aborted) return;
+              shutdown.abort(new Error(reason ?? "WebTransport lane closed."));
               incoming.end(undefined, true);
-              await Promise.resolve().then(() => reader.cancel(reason)).catch(() => {});
-              await writer.close().catch(() => {});
+              void reader.cancel(reason).catch(() => {});
+              void writer.close().catch(() => {}).finally(() => writer.releaseLock());
             }
           };
           return reliableLane;
@@ -155,11 +158,11 @@ export class WebTransportTransport implements ReactiveTransport {
           const admittedMax = requirements.maxFrameBytes ?? carrierMax;
           const maxFrameBytes = Math.min(carrierMax, admittedMax);
           const incoming = new IncomingFrameQueue(maxFrameBytes, 256, Math.max(maxFrameBytes * 256, 64 * 1024));
-          let laneClosed = false;
+          const shutdown = new AbortController();
 
           void (async () => {
             try {
-              while (!laneClosed) {
+              while (!shutdown.signal.aborted) {
                 const result = await reader.read();
                 if (result.done) break;
                 const frame = result.value instanceof Uint8Array ? result.value.slice() : new Uint8Array(result.value).slice();
@@ -181,16 +184,16 @@ export class WebTransportTransport implements ReactiveTransport {
             maxFrameBytes,
             incoming,
             async write(frame): Promise<void> {
-              if (laneClosed) throw new Error("WebTransport datagram lane is closed.");
+              if (shutdown.signal.aborted) throw new Error("WebTransport datagram lane is closed.");
               if (frame.byteLength > maxFrameBytes) throw new RangeError(`WebTransport datagram exceeds ${maxFrameBytes} bytes.`);
-              await writer.write(frame);
+              await waitWithAbort(writer.write(frame), shutdown.signal);
             },
             async close(reason): Promise<void> {
-              if (laneClosed) return;
-              laneClosed = true;
+              if (shutdown.signal.aborted) return;
+              shutdown.abort(new Error(reason ?? "WebTransport lane closed."));
               incoming.end(undefined, true);
-              await Promise.resolve().then(() => reader.cancel(reason)).catch(() => {});
-              await writer.close().catch(() => {});
+              void reader.cancel(reason).catch(() => {});
+              void writer.close().catch(() => {}).finally(() => writer.releaseLock());
             }
           };
           return datagramLane;

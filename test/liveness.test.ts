@@ -61,4 +61,43 @@ describe("PRP liveness", () => {
     expect(client.state).toBe("detached");
     await server.close().catch(() => {});
   });
+
+  it("finishes a local close when a preceding carrier write never settles", async () => {
+    const [left, right] = createMemoryTransportPair();
+    let block = false;
+    let started!: () => void;
+    const writing = new Promise<void>(resolve => { started = resolve; });
+    const transport: ReactiveTransport = {
+      id: left.id,
+      async connect(signal) {
+        const connection = await left.connect(signal);
+        return {
+          ...connection,
+          async openLane(requirements) {
+            const lane = await connection.openLane(requirements);
+            return {
+              ...lane,
+              write(frame) {
+                if (!block) return lane.write(frame);
+                started();
+                return new Promise<void>(() => {});
+              }
+            };
+          }
+        };
+      }
+    };
+    const [client, server] = await Promise.all([
+      connectWithRuntime(transport, createRuntime({ closeTimeoutMs: 25 }), { origin: "initiator" }),
+      connectWithRuntime(right, createRuntime(), { origin: "acceptor" })
+    ]);
+    block = true;
+    const send = expect(client.signal()).rejects.toThrow("done");
+    await writing;
+    const close = client.close("done");
+    expect(client.close()).toBe(close);
+    await Promise.all([close, send]);
+    expect(client.state).toBe("closed");
+    await server.close();
+  });
 });

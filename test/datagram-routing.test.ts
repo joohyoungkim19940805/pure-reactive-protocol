@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { createRuntime } from "../src/core/runtime";
 import { connectWithRuntime } from "../src/core/session";
 import {
@@ -58,16 +58,21 @@ describe("datagram-routing/1", () => {
 
   it("coalesces queued latest-wins sends per route", async () => {
     const { client, server, clientPeer, serverPeer } = await connectPair(["player.position"], ["player.position"]);
-    const values: number[] = [];
-    serverPeer.route("player.position", ({ data }) => { values.push(data[0] ?? 0); });
-    await Promise.all([
-      clientPeer.sendLatest("player.position", Uint8Array.of(1)),
-      clientPeer.sendLatest("player.position", Uint8Array.of(2)),
-      clientPeer.sendLatest("player.position", Uint8Array.of(3))
-    ]);
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(values.at(-1)).toBe(3);
-    expect(values.length).toBeLessThanOrEqual(3);
+    const original = client.sendDatagram.bind(client);
+    let release!: () => void;
+    const blocked = new Promise<void>(resolve => { release = resolve; });
+    const writes = vi.spyOn(client, "sendDatagram").mockImplementationOnce(async frame => {
+      await blocked;
+      await original(frame);
+    });
+    const received = new Promise<void>(resolve => {
+      serverPeer.route("player.position", ({ data }) => { if (data[0] === 3) resolve(); });
+    });
+    const sends = [1, 2, 3].map(value => clientPeer.sendLatest("player.position", Uint8Array.of(value)));
+    expect(writes).toHaveBeenCalledTimes(1);
+    release();
+    await Promise.all([...sends, received]);
+    expect(writes.mock.calls.map(([frame]) => frame.at(-1))).toEqual([1, 3]);
     await Promise.all([client.close(), server.close()]);
   });
 });
