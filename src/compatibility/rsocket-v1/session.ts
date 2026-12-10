@@ -352,7 +352,7 @@ export class RSocketCompatibilitySession implements ReactiveSession {
   private setup: RSocketSetupFields | undefined;
   private profileDispose: (() => void) | undefined;
   private keepAliveTimer: ReturnType<typeof setTimeout> | undefined;
-  private lastInboundAt = Date.now();
+  private lastInboundAt = performance.now();
   private inFlightReassemblyBytes = 0;
   private inFlightFragmentCount = 0;
   private closedByPeer = false;
@@ -389,7 +389,7 @@ export class RSocketCompatibilitySession implements ReactiveSession {
     this.nextWireStreamId = origin === "initiator" ? 1 : 2;
     this.highestRemoteStreamId = 0;
     this.startTail = Promise.resolve();
-    this.lastInboundAt = Date.now();
+    this.lastInboundAt = performance.now();
     this.transition("connecting");
     this.ready = deferred<void>();
     void this.ready.promise.catch(() => {});
@@ -646,7 +646,7 @@ export class RSocketCompatibilitySession implements ReactiveSession {
   private async readLoop(lane: TransportLane): Promise<void> {
     try {
       for await (const raw of lane.incoming) {
-        this.lastInboundAt = Date.now();
+        this.lastInboundAt = performance.now();
         const frame = decodeRSocketFrame(raw);
         await this.handleRawFrame(frame);
       }
@@ -980,9 +980,9 @@ export class RSocketCompatibilitySession implements ReactiveSession {
     const lifetime = this.origin === "acceptor" ? (this.setup?.lifetimeMs ?? this.options.lifetimeMs) : this.options.lifetimeMs;
     const tick = async (): Promise<void> => {
       if (this.sessionState !== "ready") return;
-      const silent = Date.now() - this.lastInboundAt;
+      const silent = performance.now() - this.lastInboundAt;
       if (silent >= lifetime) {
-        this.detach(new PureReactiveProtocolError(`RSocket peer was silent for ${silent}ms (lifetime ${lifetime}ms).`, "RSOCKET_KEEPALIVE_TIMEOUT"));
+        this.detach(new PureReactiveProtocolError(`RSocket peer was silent for ${Math.floor(silent)}ms (lifetime ${lifetime}ms).`, "RSOCKET_KEEPALIVE_TIMEOUT"));
         return;
       }
       // RSocket 1.0 requires the client/requester side to emit KEEPALIVE periodically,

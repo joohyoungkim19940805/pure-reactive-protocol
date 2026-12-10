@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { AsyncQueue } from "../src/core/async-queue";
 import type { ReactiveTransport, TransportConnection } from "../src/transport/types";
 import { RpcPeer, binaryCodec } from "../src/profile/rpc";
@@ -164,6 +164,23 @@ describe("RSocket alpha closure conformance", () => {
     const rejected = ignored.slice();
     new DataView(rejected.buffer).setUint16(4, 0x30 << 10);
     expect(() => decodeRSocketFrame(rejected)).toThrow(RSocketProtocolError);
+  });
+
+  it("expires a silent peer after a backward wall clock adjustment", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const wall = vi.spyOn(Date, "now");
+    try {
+      const session = await connectRSocket(new ManualRSocketTransport(), { keepAliveMs: 10, lifetimeMs: 50 });
+      wall.mockReturnValue(Date.now() - 9_000);
+      await vi.advanceTimersByTimeAsync(40);
+      expect(session.state).toBe("ready");
+      await vi.advanceTimersByTimeAsync(10);
+      expect(session.state).toBe("detached");
+      await session.close();
+    } finally {
+      wall.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it("sends client KEEPALIVE periodically even while unrelated inbound traffic is arriving", async () => {

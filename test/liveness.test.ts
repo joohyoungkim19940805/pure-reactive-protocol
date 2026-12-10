@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { decodeFrame } from "../src/core/codec";
 import { FrameKind } from "../src/core/frame";
 import { createRuntime } from "../src/core/runtime";
@@ -47,6 +47,26 @@ describe("PRP liveness", () => {
     expect(client.state).toBe("ready");
     expect(server.state).toBe("ready");
     await Promise.all([client.close(), server.close()]);
+  });
+
+  it("keeps a healthy peer attached after a forward wall clock adjustment", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    const wall = vi.spyOn(Date, "now");
+    try {
+      const [left, right] = createMemoryTransportPair();
+      const runtime = createRuntime({ liveness: { intervalMs: 10, timeoutMs: 50 } });
+      const [client, server] = await Promise.all([
+        connectWithRuntime(left, runtime, { origin: "initiator" }),
+        connectWithRuntime(right, runtime, { origin: "acceptor" })
+      ]);
+      wall.mockReturnValue(Date.now() + 9_000);
+      await vi.advanceTimersByTimeAsync(100);
+      expect([client.state, server.state]).toEqual(["ready", "ready"]);
+      await Promise.all([client.close(), server.close()]);
+    } finally {
+      wall.mockRestore();
+      vi.useRealTimers();
+    }
   });
 
   it("detaches a physically-open attachment that becomes silent", async () => {

@@ -364,7 +364,7 @@ class ReactiveSessionImpl implements ReactiveSession {
   private pendingSignalBytes = 0;
   private activeSignalTasks = 0;
   private livenessTimer: ReturnType<typeof setTimeout> | undefined;
-  private lastInboundAt = Date.now();
+  private lastInboundAt = performance.now();
   private nextProbeId = 1n;
 
   readonly [SESSION_INTEGRATION]: SessionIntegration = {
@@ -414,7 +414,7 @@ class ReactiveSessionImpl implements ReactiveSession {
     this.highestRemoteStreamId = 0n;
     this.outgoingSequence = 1n;
     this.expectedIncomingSequence = 1n;
-    this.lastInboundAt = Date.now();
+    this.lastInboundAt = performance.now();
     this.nextProbeId = 1n;
     this.stopLiveness();
     this.writeTail = Promise.resolve();
@@ -824,7 +824,7 @@ class ReactiveSessionImpl implements ReactiveSession {
           : decodeFrame(raw, this.sessionState === "connecting" ? BOOTSTRAP_PROTOCOL_LIMITS : this.runtime.limits);
         if (frame.sequence !== this.expectedIncomingSequence) throw new ProtocolViolationError(`Expected peer sequence ${this.expectedIncomingSequence}, received ${frame.sequence}.`);
         this.expectedIncomingSequence += 1n;
-        this.lastInboundAt = Date.now();
+        this.lastInboundAt = performance.now();
         await this.handleFrame(frame);
       }
       if (this.sessionState !== "closed") this.detach();
@@ -1095,7 +1095,7 @@ class ReactiveSessionImpl implements ReactiveSession {
           // Best-effort lane violations are isolated: drop the datagram, keep reliable PRP alive.
           continue;
         }
-        this.lastInboundAt = Date.now();
+        this.lastInboundAt = performance.now();
         const datagram: SessionDatagram = { data };
         let handled = false;
         for (const acceptor of this.datagramAcceptors) {
@@ -1227,10 +1227,9 @@ class ReactiveSessionImpl implements ReactiveSession {
     this.stopLiveness();
     const tick = async (): Promise<void> => {
       if (this.sessionState !== "ready") return;
-      const now = Date.now();
-      const silentFor = now - this.lastInboundAt;
+      const silentFor = performance.now() - this.lastInboundAt;
       if (silentFor >= this.runtime.liveness.timeoutMs) {
-        this.detach(new LivenessTimeoutError(`No inbound PRP frame was received for ${silentFor}ms (timeout ${this.runtime.liveness.timeoutMs}ms).`));
+        this.detach(new LivenessTimeoutError(`No inbound PRP frame was received for ${Math.floor(silentFor)}ms (timeout ${this.runtime.liveness.timeoutMs}ms).`));
         return;
       }
       if (silentFor >= this.runtime.liveness.intervalMs) {
