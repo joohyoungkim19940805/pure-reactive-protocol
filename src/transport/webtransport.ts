@@ -45,13 +45,11 @@ export class WebTransportTransport implements ReactiveTransport {
     void transport.closed.catch(() => {});
     let rejectAbort!: (reason?: unknown) => void;
     const abortedPromise = new Promise<never>((_resolve, reject) => { rejectAbort = reject; });
-    const aborted = () => {
-      try { transport.close({ reason: "aborted" }); } catch { /* best effort */ }
-      rejectAbort(abortError(signal));
-    };
+    const aborted = () => rejectAbort(abortError(signal));
     signal?.addEventListener("abort", aborted, { once: true });
 
     try {
+      if (signal?.aborted) aborted();
       await Promise.race([transport.ready, abortedPromise]);
     } catch (error) {
       try { transport.close({ reason: "connection failed" }); } catch { /* best effort */ }

@@ -183,20 +183,29 @@ describe("WebTransport carriers", () => {
     await connection.close(undefined, "done");
   });
 
-  it("closes an in-progress WebTransport handshake when aborted", async () => {
-    class PendingWebTransport extends MockWebTransport {
-      override readonly ready = new Promise<void>(() => {});
-    }
-    const controller = new AbortController();
-    const reason = new Error("stop");
-    const connected = new WebTransportTransport("https://localhost/prp", {
-      webTransportCtor: PendingWebTransport as unknown as typeof WebTransport
-    }).connect(controller.signal);
+  it.each([
+    { name: "native", Transport: WebTransportTransport },
+    { name: "RSocket", Transport: RSocketWebTransportTransport }
+  ])(
+    "$name preserves the timeout reason when closing a pending browser handshake",
+    async ({ Transport }) => {
+      const handshake = deferred<void>();
+      const close = vi.fn(() => handshake.reject(new DOMException("close() is called while connecting.", "WebTransportError")));
+      class PendingWebTransport extends MockWebTransport {
+        override readonly ready = handshake.promise;
+        override close = close;
+      }
+      const controller = new AbortController();
+      const reason = new DOMException("opening timed out", "TimeoutError");
+      const connected = new Transport("https://localhost/prp", {
+        webTransportCtor: PendingWebTransport as unknown as typeof WebTransport
+      }).connect(controller.signal);
 
-    controller.abort(reason);
-    await expect(connected).rejects.toBe(reason);
-    expect(MockWebTransport.last?.closeInfo).toEqual({ reason: "connection failed" });
-  });
+      controller.abort(reason);
+      await expect(connected).rejects.toBe(reason);
+      expect(close).toHaveBeenCalledTimes(1);
+    }
+  );
 });
 
 describe("native WebTransport shutdown", () => {
