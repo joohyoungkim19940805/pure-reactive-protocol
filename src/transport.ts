@@ -4,6 +4,7 @@ export * from "./transport/byte-stream";
 export * from "./transport/framing";
 export * from "./transport/incoming";
 export * from "./transport/memory";
+export * from "./transport/resume";
 export * from "./transport/static";
 export * from "./transport/websocket";
 export * from "./transport/webtransport";

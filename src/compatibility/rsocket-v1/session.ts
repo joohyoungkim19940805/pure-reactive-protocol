@@ -1,4 +1,4 @@
-import { AsyncQueue, deferred, type Deferred } from "../../core/async-queue";
+import { AsyncQueue, deferred, waitWithAbort, type Deferred } from "../../core/async-queue";
 import { attribute, bytes, strictText, type ProtocolAttribute } from "../../core/attributes";
 import { CapabilitySet, type CapabilityDescriptor, type NegotiatedCapability } from "../../core/capabilities";
 import {
@@ -75,6 +75,8 @@ export interface RSocketCompatibilityOptions {
   /** Session-wide upper bound for bytes retained by incomplete fragmented sequences. */
   readonly maxInFlightReassemblyBytes?: number;
   readonly handshakeTimeoutMs?: number;
+  /** Maximum time to flush CONNECTION_CLOSE before releasing the carrier. Default 500 ms. */
+  readonly closeTimeoutMs?: number;
 }
 
 interface ResolvedOptions {
@@ -85,6 +87,7 @@ interface ResolvedOptions {
   readonly maxItemBytes: number;
   readonly maxInFlightReassemblyBytes: number;
   readonly handshakeTimeoutMs: number;
+  readonly closeTimeoutMs: number;
 }
 
 interface FragmentAssembly {
@@ -137,6 +140,10 @@ const resolveOptions = (options: RSocketCompatibilityOptions = {}): ResolvedOpti
   const maxItemBytes = options.maxItemBytes ?? 64 * 1024 * 1024;
   const maxInFlightReassemblyBytes = options.maxInFlightReassemblyBytes ?? 128 * 1024 * 1024;
   const handshakeTimeoutMs = options.handshakeTimeoutMs ?? 30_000;
+  const closeTimeoutMs = options.closeTimeoutMs ?? 500;
+  if (!Number.isSafeInteger(closeTimeoutMs) || closeTimeoutMs <= 0 || closeTimeoutMs > 0x7fffffff) {
+    throw new RangeError("closeTimeoutMs must be a positive 32-bit timer interval.");
+  }
   for (const [name, value] of Object.entries({ keepAliveMs, lifetimeMs, maxFrameBytes, maxItemBytes, maxInFlightReassemblyBytes, handshakeTimeoutMs })) {
     if (!Number.isSafeInteger(value) || value <= 0) throw new RangeError(`${name} must be a positive safe integer.`);
   }
@@ -144,7 +151,7 @@ const resolveOptions = (options: RSocketCompatibilityOptions = {}): ResolvedOpti
   if (lifetimeMs <= keepAliveMs) throw new RangeError("RSocket lifetimeMs must be greater than keepAliveMs.");
   if (maxFrameBytes < 64 || maxFrameBytes > RSOCKET_MAX_FRAME_BYTES) throw new RangeError(`maxFrameBytes must be between 64 and ${RSOCKET_MAX_FRAME_BYTES}.`);
   if (maxInFlightReassemblyBytes < maxFrameBytes) throw new RangeError("maxInFlightReassemblyBytes must be at least maxFrameBytes.");
-  return Object.freeze({ codec, keepAliveMs, lifetimeMs, maxFrameBytes, maxItemBytes, maxInFlightReassemblyBytes, handshakeTimeoutMs });
+  return Object.freeze({ codec, keepAliveMs, lifetimeMs, maxFrameBytes, maxItemBytes, maxInFlightReassemblyBytes, handshakeTimeoutMs, closeTimeoutMs });
 };
 
 const randomId = (): string => {
@@ -356,6 +363,8 @@ export class RSocketCompatibilitySession implements ReactiveSession {
   private inFlightReassemblyBytes = 0;
   private inFlightFragmentCount = 0;
   private closedByPeer = false;
+  private readonly writeAbort = new AbortController();
+  private closing?: Promise<void>;
 
   readonly [SESSION_INTEGRATION]: SessionIntegration = {
     registerAcceptor: (acceptor) => { this.acceptors.add(acceptor); return () => this.acceptors.delete(acceptor); },
@@ -449,10 +458,23 @@ export class RSocketCompatibilitySession implements ReactiveSession {
     await this.write({ type: RSocketFrameType.METADATA_PUSH, streamId: 0, metadata });
   }
 
-  async close(reason = "closed"): Promise<void> {
+  close(reason = "closed"): Promise<void> {
+    return this.closing ??= this.closeGracefully(reason);
+  }
+
+  private async closeGracefully(reason: string): Promise<void> {
     if (this.sessionState === "closed") return;
+    this.stopKeepAlive();
     if (this.sessionState === "ready" && !this.closedByPeer) {
-      await this.write({ type: RSocketFrameType.ERROR, streamId: 0, errorCode: RSocketErrorCode.CONNECTION_CLOSE, data: boundedText(reason) }).catch(() => {});
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const deadline = new Promise<void>(resolve => { timer = setTimeout(resolve, this.options.closeTimeoutMs); });
+      try {
+        const sendClose = this.write({ type: RSocketFrameType.ERROR, streamId: 0,
+          errorCode: RSocketErrorCode.CONNECTION_CLOSE, data: boundedText(reason) }).catch(() => {});
+        await Promise.race([sendClose, deadline]);
+      } finally {
+        clearTimeout(timer);
+      }
     }
     await this.finishClosed(reason);
   }
@@ -965,8 +987,9 @@ export class RSocketCompatibilitySession implements ReactiveSession {
     if (!this.lane) throw new ConnectionLostError("RSocket transport lane is unavailable.");
     const encoded = encodeRSocketFrame(frame);
     if (encoded.byteLength > this.options.maxFrameBytes) throw new PureReactiveProtocolError(`RSocket frame exceeds configured ${this.options.maxFrameBytes} bytes.`, "RSOCKET_FRAME_TOO_LARGE");
-    try { await this.lane.write(encoded); }
+    try { await waitWithAbort(this.lane.write(encoded), this.writeAbort.signal); }
     catch (cause) {
+      if (this.writeAbort.signal.aborted) throw this.writeAbort.signal.reason;
       const error = cause instanceof Error ? new ConnectionLostError(cause.message, { cause }) : new ConnectionLostError();
       this.detach(error);
       throw error;
@@ -978,7 +1001,8 @@ export class RSocketCompatibilitySession implements ReactiveSession {
     const peerKeepAliveMs = this.setup?.keepAliveMs ?? this.options.keepAliveMs;
     const interval = this.origin === "initiator" ? this.options.keepAliveMs : Math.max(10, Math.min(peerKeepAliveMs, this.options.keepAliveMs));
     const lifetime = this.origin === "acceptor" ? (this.setup?.lifetimeMs ?? this.options.lifetimeMs) : this.options.lifetimeMs;
-    const tick = async (): Promise<void> => {
+    let probePending = false;
+    const tick = (): void => {
       if (this.sessionState !== "ready") return;
       const silent = performance.now() - this.lastInboundAt;
       if (silent >= lifetime) {
@@ -987,16 +1011,18 @@ export class RSocketCompatibilitySession implements ReactiveSession {
       }
       // RSocket 1.0 requires the client/requester side to emit KEEPALIVE periodically,
       // regardless of unrelated application traffic received from the peer.
-      if (this.origin === "initiator") {
-        await this.write({ type: RSocketFrameType.KEEPALIVE, streamId: 0, flags: RSOCKET_FLAG_RESPOND, lastReceivedPosition: 0n }).catch(() => {});
+      if (this.origin === "initiator" && !probePending) {
+        probePending = true;
+        void this.write({ type: RSocketFrameType.KEEPALIVE, streamId: 0, flags: RSOCKET_FLAG_RESPOND, lastReceivedPosition: 0n })
+          .catch(() => {}).finally(() => { probePending = false; });
       }
       if (this.sessionState === "ready") this.scheduleKeepAlive(tick, interval);
     };
     this.scheduleKeepAlive(tick, interval);
   }
 
-  private scheduleKeepAlive(tick: () => Promise<void>, interval: number): void {
-    this.keepAliveTimer = setTimeout(() => { void tick(); }, interval);
+  private scheduleKeepAlive(tick: () => void, interval: number): void {
+    this.keepAliveTimer = setTimeout(tick, interval);
     (this.keepAliveTimer as unknown as { unref?: () => void }).unref?.();
   }
   private stopKeepAlive(): void { if (this.keepAliveTimer) clearTimeout(this.keepAliveTimer); this.keepAliveTimer = undefined; }
@@ -1047,8 +1073,9 @@ export class RSocketCompatibilitySession implements ReactiveSession {
     const lane = this.lane; const connection = this.connection;
     this.lane = undefined; this.connection = undefined;
     this.transition("closed");
-    await Promise.resolve(lane?.close(reason)).catch(() => {});
-    await Promise.resolve(connection?.close(undefined, reason)).catch(() => {});
+    this.writeAbort.abort(error);
+    void Promise.resolve(lane?.close(reason)).catch(() => {});
+    void Promise.resolve(connection?.close(undefined, reason)).catch(() => {});
   }
 
   private detach(error?: unknown): void {
@@ -1066,6 +1093,7 @@ export class RSocketCompatibilitySession implements ReactiveSession {
     const lane = this.lane; const connection = this.connection;
     this.lane = undefined; this.connection = undefined;
     this.transition("detached");
+    this.writeAbort.abort(failure);
     void Promise.resolve(lane?.close("detached")).catch(() => {});
     void Promise.resolve(connection?.close(undefined, "detached")).catch(() => {});
   }

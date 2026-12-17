@@ -55,7 +55,7 @@ export interface SessionDatagram {
   readonly data: Uint8Array;
 }
 
-export type SessionState = "idle" | "connecting" | "ready" | "detached" | "closed";
+export type SessionState = "idle" | "connecting" | "ready" | "resuming" | "detached" | "closed";
 export type SessionOrigin = "initiator" | "acceptor";
 
 export interface ReactiveStream extends AsyncIterable<StreamMessage> {
@@ -378,7 +378,8 @@ class ReactiveSessionImpl implements ReactiveSession {
     this.outboundLimits = runtime.limits;
   }
 
-  get state(): SessionState { return this.sessionState; }
+  private recovering = false;
+  get state(): SessionState { return this.recovering && this.sessionState === "ready" ? "resuming" : this.sessionState; }
   get sessionId(): string { return this.logicalSessionId; }
   get signals(): AsyncIterable<SessionSignal> {
     const queue = this.incomingSignals;
@@ -407,7 +408,7 @@ class ReactiveSessionImpl implements ReactiveSession {
 
   async attach(transport: ReactiveTransport, options: AttachOptions): Promise<this> {
     if (this.sessionState === "closed") throw new PureReactiveProtocolError("Session is closed.", "SESSION_CLOSED");
-    if (this.sessionState !== "idle") throw new PureReactiveProtocolError("This alpha does not reattach a detached logical session. Create a fresh session until resume/migration is implemented.", "SESSION_REATTACH_UNSUPPORTED");
+    if (this.sessionState !== "idle") throw new PureReactiveProtocolError("A terminated session cannot reattach. Use ResumableTransport before connecting.", "SESSION_REATTACH_UNSUPPORTED");
     this.transition("connecting");
     this.origin = options.origin;
     this.nextStreamId = options.origin === "initiator" ? 1n : 2n;
@@ -475,6 +476,15 @@ class ReactiveSessionImpl implements ReactiveSession {
         }
       }
       this.offeredCapabilities = this.runtime.capabilities.filter((capability) => physicallyAvailable.has(capability.id));
+
+      if (this.connection.recovery) {
+        this.offeredCapabilities = [...this.offeredCapabilities, { id: "prp.core.resume", minVersion: 1, maxVersion: 1 }];
+        this.connection.recovery.listen(paused => {
+          this.recovering = paused;
+          if (!paused) this.lastInboundAt = performance.now();
+          if (this.sessionState === "ready") this.transition("ready");
+        });
+      }
 
       if (options.origin === "initiator") {
         await this.writeFrame({
@@ -575,6 +585,7 @@ class ReactiveSessionImpl implements ReactiveSession {
 
   private async closeGracefully(reason: string): Promise<void> {
     if (this.sessionState === "closed") return;
+    this.stopLiveness();
     if (this.sessionState === "ready" && this.lane) {
       let timer: ReturnType<typeof setTimeout> | undefined;
       const deadline = new Promise<void>((resolve) => { timer = setTimeout(resolve, this.runtime.closeTimeoutMs); });
@@ -1034,6 +1045,8 @@ class ReactiveSessionImpl implements ReactiveSession {
   }
 
   private applyPeerLimits(): void {
+    if (this.connection?.recovery && !this.negotiated.has("prp.core.resume"))
+      throw new CapabilityMismatchError("PRS1 requires prp.core.resume v1.");
     const capability = this.negotiated.get(CORE_LIMITS_CAPABILITY_ID);
     if (!capability) throw new CapabilityMismatchError(`Required capability was not negotiated: ${CORE_LIMITS_CAPABILITY_ID}`);
     let remote;
@@ -1225,25 +1238,34 @@ class ReactiveSessionImpl implements ReactiveSession {
 
   private startLiveness(): void {
     this.stopLiveness();
-    const tick = async (): Promise<void> => {
+    let probePending = false;
+    const tick = (): void => {
       if (this.sessionState !== "ready") return;
+      if (this.recovering) return this.scheduleLiveness(tick);
       const silentFor = performance.now() - this.lastInboundAt;
       if (silentFor >= this.runtime.liveness.timeoutMs) {
+        if (this.connection?.recovery) {
+          this.connection.recovery.interrupt();
+          if (this.sessionState === "ready") this.scheduleLiveness(tick);
+          return;
+        }
         this.detach(new LivenessTimeoutError(`No inbound PRP frame was received for ${Math.floor(silentFor)}ms (timeout ${this.runtime.liveness.timeoutMs}ms).`));
         return;
       }
-      if (silentFor >= this.runtime.liveness.intervalMs) {
+      if (!probePending && silentFor >= this.runtime.liveness.intervalMs) {
+        probePending = true;
         const probe = this.nextProbeId;
         this.nextProbeId = probe >= MAX_U64 ? 1n : probe + 1n;
-        await this.writeFrame({ kind: FrameKind.PING, streamId: 0n, payload: encodeProbe(probe) }).catch(() => {});
+        void this.writeFrame({ kind: FrameKind.PING, streamId: 0n, payload: encodeProbe(probe) })
+          .catch(() => {}).finally(() => { probePending = false; });
       }
       if (this.sessionState === "ready") this.scheduleLiveness(tick);
     };
     this.scheduleLiveness(tick);
   }
 
-  private scheduleLiveness(tick: () => Promise<void>): void {
-    this.livenessTimer = setTimeout(() => { void tick(); }, this.runtime.liveness.intervalMs);
+  private scheduleLiveness(tick: () => void): void {
+    this.livenessTimer = setTimeout(tick, this.runtime.liveness.intervalMs);
     (this.livenessTimer as unknown as { unref?: () => void }).unref?.();
   }
 
@@ -1319,8 +1341,9 @@ class ReactiveSessionImpl implements ReactiveSession {
 
   private transition(state: SessionState): void {
     this.sessionState = state;
+    const current = this.state;
     for (const listener of this.stateListeners) {
-      try { listener(state); } catch { /* state observers cannot corrupt protocol state */ }
+      try { listener(current); } catch { /* state observers cannot corrupt protocol state */ }
     }
   }
 }

@@ -1,0 +1,94 @@
+import { describe, expect, it, vi } from "vitest";
+import { connectWithRuntime, createRuntime } from "../src/core";
+import { createMemoryTransportPair, ResumableTransport, ResumeRegistry, type TransportConnection } from "../src/transport";
+
+async function fixture(windowMs = 1500) {
+  const registry = new ResumeRegistry({ windowMs }, 1);
+  const runtime = createRuntime({ compactFrames: true, closeTimeoutMs: 30 });
+  let server!: ReturnType<typeof connectWithRuntime>, current!: TransportConnection;
+  const link = { dropData: false, dropAck: false, offline: false, scope: "alice", delivered: 0, attempts: 0 };
+  const carrier = {
+    id: "test",
+    async connect() {
+      if (link.offline) throw new Error("offline");
+      link.attempts++;
+      const [left, right] = createMemoryTransportPair();
+      void registry.accept(right, link.scope).then(transport => {
+        if (transport) server = connectWithRuntime(transport, runtime, { origin: "acceptor" });
+      }, () => {});
+      const connection = current = await left.connect();
+      return {
+        ...connection,
+        async openLane() {
+          const lane = await connection.openLane();
+          return { ...lane, write: async (frame: Uint8Array) => {
+            if (frame[4] === 6) {
+              if (link.dropData) return;
+              link.delivered++;
+            }
+            if (link.dropAck && frame[4] === 7) return;
+            return lane.write(frame);
+          } };
+        }
+      };
+    }
+  };
+  const client = await connectWithRuntime(new ResumableTransport(carrier, { windowMs }), runtime, { origin: "initiator" });
+  return { client, server: await server, registry, link, cut: () => current.close() };
+}
+
+describe("native PRS1", () => {
+  it("replays a missing DATA, suppresses an acknowledged delivery with a lost ACK and keeps demand on both halves", async () => {
+    const { client, server, registry, link, cut } = await fixture();
+    expect(client.supports("prp.core.resume")).toBe(true);
+    expect(client.maxDatagramBytes).toBe(0);
+    const states: string[] = [];
+    client.onStateChange(state => states.push(state));
+    const a = await client.open();
+    const b = (await server[Symbol.asyncIterator]().next()).value!;
+    const fromServer = a[Symbol.asyncIterator](), fromClient = b[Symbol.asyncIterator]();
+    await Promise.all([a.request(2), b.request(1)]);
+    link.dropData = link.dropAck = true;
+    await a.send(Uint8Array.of(1));
+    const blocked = a.send(Uint8Array.of(2));
+    await b.send(Uint8Array.of(3));
+    expect((await fromServer.next()).value.data).toEqual(Uint8Array.of(3));
+    link.dropData = link.dropAck = false;
+    await cut();
+    await vi.waitFor(() => expect(states).toEqual(["resuming", "ready"]));
+    expect((await fromClient.next()).value.data).toEqual(Uint8Array.of(1));
+    expect(a.id).toBe(b.id);
+    await b.request(1);
+    await blocked;
+    expect((await fromClient.next()).value.data).toEqual(Uint8Array.of(2));
+    await b.send(Uint8Array.of(4));
+    expect((await fromServer.next()).value.data).toEqual(Uint8Array.of(4));
+    await Promise.all([a.complete(), b.complete()]);
+    expect((await fromServer.next()).done).toBe(true);
+    expect((await fromClient.next()).done).toBe(true);
+    await client.close();
+    await vi.waitFor(() => expect(registry.size).toBe(0));
+    registry.close();
+  });
+
+  it("expires offline sessions and pending demand without creating a fresh session", async () => {
+    const { client, server, registry, link, cut } = await fixture(160);
+    const stream = await client.open();
+    const pending = expect(stream.send(Uint8Array.of(1))).rejects.toThrow();
+    link.offline = true;
+    await cut();
+    await vi.waitFor(() => expect([client.state, server.state]).toEqual(["detached", "detached"]));
+    await pending;
+    expect(registry.size).toBe(0);
+    registry.close();
+  });
+
+  it("rejects a changed principal without starting a second session", async () => {
+    const { client, registry, link, cut } = await fixture();
+    link.scope = "bob";
+    await cut();
+    await vi.waitFor(() => expect(client.state).toBe("detached"));
+    expect(link.attempts).toBe(2);
+    registry.close();
+  });
+});

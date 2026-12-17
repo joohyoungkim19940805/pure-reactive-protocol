@@ -6,7 +6,7 @@ import { connectWithRuntime } from "../src/core/session";
 import { createMemoryTransportPair } from "../src/transport/memory";
 import type { ReactiveTransport } from "../src/transport/types";
 
-const dropAfterWelcome = (delegate: ReactiveTransport): ReactiveTransport => ({
+const dropAfterWelcome = (delegate: ReactiveTransport, onPing?: () => Promise<void>): ReactiveTransport => ({
   id: `silent:${delegate.id}`,
   async connect(signal) {
     const connection = await delegate.connect(signal);
@@ -16,6 +16,7 @@ const dropAfterWelcome = (delegate: ReactiveTransport): ReactiveTransport => ({
         const lane = await connection.openLane(requirements);
         return {
           ...lane,
+          write: frame => onPing && decodeFrame(frame).kind === FrameKind.PING ? onPing() : lane.write(frame),
           incoming: {
             async *[Symbol.asyncIterator]() {
               let welcomeSeen = false;
@@ -35,6 +36,26 @@ const dropAfterWelcome = (delegate: ReactiveTransport): ReactiveTransport => ({
 });
 
 describe("PRP liveness", () => {
+  it("expires a silent peer even while the first PING write is blocked", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    try {
+      const [left, right] = createMemoryTransportPair();
+      const blocked = vi.fn(() => new Promise<void>(() => {}));
+      const [client, server] = await Promise.all([
+        connectWithRuntime(dropAfterWelcome(left, blocked), createRuntime({ liveness: { intervalMs: 10, timeoutMs: 50 } }), { origin: "initiator" }),
+        connectWithRuntime(right, createRuntime(), { origin: "acceptor" })
+      ]);
+      await vi.advanceTimersByTimeAsync(49);
+      expect(blocked).toHaveBeenCalledOnce();
+      expect(client.state).toBe("ready");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(client.state).toBe("detached");
+      await server.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps an idle healthy session alive through PING/PONG", async () => {
     const [left, right] = createMemoryTransportPair();
     const runtimeA = createRuntime({ liveness: { intervalMs: 10, timeoutMs: 60 } });

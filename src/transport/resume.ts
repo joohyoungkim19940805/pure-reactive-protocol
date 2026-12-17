@@ -1,0 +1,337 @@
+import { deferred, waitWithAbort, type Deferred } from "../core/async-queue";
+import { ConnectionLostError, ProtocolViolationError } from "../core/errors";
+import { DEFAULT_PROTOCOL_LIMITS } from "../core/limits";
+import { IncomingFrameQueue } from "./incoming";
+import { RELIABLE_ORDERED_LANE, type ReactiveTransport, type TransportConnection, type TransportLane, type TransportCloseEvent } from "./types";
+
+export interface ResumeOptions {
+  readonly windowMs?: number;
+  readonly attemptTimeoutMs?: number;
+  readonly maxJournalFrames?: number;
+  readonly maxJournalBytes?: number;
+  readonly maxFrameBytes?: number;
+}
+
+function resolve(options: ResumeOptions): Required<ResumeOptions> {
+  const limits = {
+    windowMs: options.windowMs ?? 30_000,
+    attemptTimeoutMs: options.attemptTimeoutMs ?? 5_000,
+    maxJournalFrames: options.maxJournalFrames ?? 512,
+    maxJournalBytes: options.maxJournalBytes ?? 32 * 1024 * 1024,
+    maxFrameBytes: options.maxFrameBytes ?? DEFAULT_PROTOCOL_LIMITS.maxFrameBytes
+  };
+  for (const [key, value] of Object.entries(limits)) {
+    if (!Number.isInteger(value) || value <= 0 || value > 0x7fffffff - 13) throw new RangeError("Invalid resume limit: " + key);
+  }
+  return limits;
+}
+
+const START = 1, ACCEPT = 2, RESUME = 3, OK = 4, REJECT = 5, DATA = 6, ACK = 7;
+const magic = 0x50525331; // PRS1
+const maxPosition = 0x7fffffffffffffffn;
+
+function record(kind: number, ...fields: (Uint8Array | bigint)[]): Uint8Array {
+  const bytes = new Uint8Array(5 + fields.reduce<number>((n, field) => n + (typeof field === "bigint" ? 8 : field.length), 0));
+  const view = new DataView(bytes.buffer);
+  view.setUint32(0, magic);
+  bytes[4] = kind;
+  let offset = 5;
+  for (const field of fields) {
+    if (typeof field === "bigint") { view.setBigUint64(offset, field); offset += 8; }
+    else { bytes.set(field, offset); offset += field.length; }
+  }
+  return bytes;
+}
+
+function check(bytes: Uint8Array, kind: number, size: number) {
+  if (bytes.length !== size || bytes[4] !== kind || new DataView(bytes.buffer, bytes.byteOffset).getUint32(0) !== magic)
+    throw new ProtocolViolationError("Malformed PRS1 record.");
+}
+function position(bytes: Uint8Array, offset: number) {
+  const value = new DataView(bytes.buffer, bytes.byteOffset).getBigUint64(offset);
+  if (value > maxPosition) throw new ProtocolViolationError("Invalid PRS1 position.");
+  return value;
+}
+
+type Wire = { connection: TransportConnection; lane: TransportLane; input: AsyncIterator<Uint8Array> };
+type Entry = { bytes: Uint8Array; written: Deferred<void> };
+
+function release(connection: TransportConnection) {
+  void Promise.resolve().then(() => connection.close(undefined, "release PRS1 carrier")).catch(() => {});
+}
+
+async function first(wire: Wire, signal: AbortSignal) {
+  const next = await waitWithAbort(wire.input.next(), signal);
+  if (next.done) throw new ConnectionLostError();
+  return next.value;
+}
+
+async function handshake<T>(transport: ReactiveTransport, limits: Required<ResumeOptions>, signal: AbortSignal | undefined,
+    handle: (wire: Wire, signal: AbortSignal) => Promise<T>): Promise<T> {
+  const timeout = new AbortController();
+  const timer = setTimeout(() => timeout.abort(new ConnectionLostError("PRS1 handshake timed out.")), limits.attemptTimeoutMs);
+  const abort = () => timeout.abort(signal?.reason);
+  signal?.addEventListener("abort", abort, { once: true });
+  let connection: TransportConnection | undefined;
+  try {
+    signal?.throwIfAborted();
+    const opening = transport.connect(timeout.signal);
+    void opening.then(c => { if (timeout.signal.aborted) release(c); }, () => {});
+    connection = await waitWithAbort(opening, timeout.signal);
+    const lane = await waitWithAbort(connection.openLane({ ...RELIABLE_ORDERED_LANE, maxFrameBytes: Math.max(53, limits.maxFrameBytes + 13) }), timeout.signal);
+    return await handle({ connection, lane, input: lane.incoming[Symbol.asyncIterator]() }, timeout.signal);
+  } catch (error) {
+    if (connection) release(connection);
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    signal?.removeEventListener("abort", abort);
+  }
+}
+
+class LogicalConnection implements TransportConnection {
+  readonly description = { id: "prp-resume", traits: ["reliable", "ordered"] };
+  private readonly terminal = deferred<TransportCloseEvent>();
+  readonly closed = this.terminal.promise;
+  private readonly incoming: IncomingFrameQueue;
+  private readonly journal = new Map<bigint, Entry>();
+  private readonly stop = new AbortController();
+  private claimed = false;
+  private wire?: Wire | undefined;
+  private epoch = 0n;
+  private received = 0n;
+  private confirmed = 0n;
+  private highestSent = 0n;
+  private last = 0n;
+  private journalBytes = 0;
+  private cursor = 0n;
+  private ackPending = false;
+  private lastWasAck = false;
+  private sending = false;
+  private expiry: ReturnType<typeof setTimeout> | undefined;
+  private retry: ReturnType<typeof setTimeout> | undefined;
+  private notify?: (paused: boolean) => void;
+  readonly recovery = {
+    listen: (notify: (paused: boolean) => void) => { this.notify = notify; if (this.expiry !== undefined) notify(true); },
+    interrupt: () => { if (this.wire) this.lost(this.wire); }
+  };
+
+  constructor(private readonly limits: Required<ResumeOptions>, private readonly token: Uint8Array,
+              private readonly dial?: ReactiveTransport, private readonly unregister?: () => void) {
+    this.incoming = new IncomingFrameQueue(limits.maxFrameBytes);
+  }
+
+  async openLane(requirements = RELIABLE_ORDERED_LANE): Promise<TransportLane> {
+    if (this.claimed || requirements.reliability !== "reliable" || requirements.ordering !== "ordered")
+      throw new Error("PRS1 exposes one ordered reliable lane.");
+    this.claimed = true;
+    return { id: "prp-resume", incoming: this.incoming, maxFrameBytes: this.limits.maxFrameBytes,
+      write: frame => this.write(frame), close: reason => this.close(undefined, reason) };
+  }
+
+  private async write(frame: Uint8Array) {
+    if (this.stop.signal.aborted) throw new ConnectionLostError();
+    if (!frame.length || frame.length > this.limits.maxFrameBytes || this.last === maxPosition ||
+        this.journal.size >= this.limits.maxJournalFrames || frame.length + 13 > this.limits.maxJournalBytes - this.journalBytes) {
+      const error = new ConnectionLostError("PRS1 replay budget exhausted.");
+      this.end(error);
+      throw error;
+    }
+    const bytes = record(DATA, ++this.last, frame);
+    const written = deferred<void>();
+    this.journal.set(this.last, { bytes, written });
+    this.journalBytes += bytes.length;
+    this.pump();
+    return written.promise;
+  }
+
+  private acknowledge(value: bigint) {
+    if (value < this.confirmed || value > this.highestSent) throw new ProtocolViolationError("Invalid PRS1 acknowledgement.");
+    while (this.confirmed < value) {
+      const entry = this.journal.get(++this.confirmed)!;
+      this.journal.delete(this.confirmed);
+      this.journalBytes -= entry.bytes.length;
+      entry.written.resolve();
+    }
+  }
+
+  private pump() {
+    const wire = this.wire;
+    if (!wire || this.sending) return;
+    const entry = this.ackPending && !this.lastWasAck ? undefined : this.journal.get(this.cursor + 1n);
+    if (!entry && !this.ackPending) return;
+    this.sending = true;
+    this.lastWasAck = !entry;
+    if (entry) {
+      this.cursor++;
+      if (this.cursor > this.highestSent) this.highestSent = this.cursor;
+    } else this.ackPending = false;
+    const bytes = entry?.bytes ?? record(ACK, this.received);
+    void Promise.resolve().then(() => {
+      if (wire === this.wire) return wire.lane.write(bytes);
+    }).then(() => {
+      if (wire !== this.wire) return;
+      entry?.written.resolve();
+      this.sending = false;
+      this.pump();
+    }, () => this.lost(wire));
+  }
+
+  private async read(wire: Wire) {
+    try {
+      while (wire === this.wire) {
+        const next = await wire.input.next();
+        if (wire !== this.wire) return;
+        if (next.done) break;
+        const bytes = next.value;
+        if (bytes[4] === ACK) {
+          check(bytes, ACK, 13);
+          this.acknowledge(position(bytes, 5));
+        } else {
+          check(bytes, DATA, bytes.length);
+          if (bytes.length <= 13 || bytes.length > this.limits.maxFrameBytes + 13 || position(bytes, 5) !== this.received + 1n)
+            throw new ProtocolViolationError("Invalid PRS1 delivery sequence.");
+          this.incoming.pushOrThrow(bytes.slice(13));
+          this.received++;
+          this.ackPending = true;
+          this.pump();
+        }
+      }
+    } catch (error) {
+      if (wire === this.wire && error instanceof ProtocolViolationError) { this.end(error); return; }
+    }
+    this.lost(wire);
+  }
+
+  private lost(wire: Wire) {
+    if (wire !== this.wire || this.stop.signal.aborted) return;
+    this.wire = undefined;
+    release(wire.connection);
+    this.expiry = setTimeout(() => this.end(new ConnectionLostError("PRS1 recovery window expired.")), this.limits.windowMs);
+    this.notify?.(true);
+    if (this.dial) this.schedule(100);
+  }
+
+  private schedule(delay: number) {
+    if (this.stop.signal.aborted) return;
+    this.retry = setTimeout(() => {
+      const epoch = ++this.epoch;
+      void handshake(this.dial!, this.limits, this.stop.signal, async (wire, signal) => {
+        await waitWithAbort(wire.lane.write(record(RESUME, this.token, epoch, this.received)), signal);
+        const reply = await first(wire, signal);
+        check(reply, OK, 21);
+        if (position(reply, 5) !== epoch) throw new ProtocolViolationError("Stale PRS1 epoch.");
+        this.bind(wire, position(reply, 13));
+      }).catch(error => {
+        if (error instanceof ProtocolViolationError) this.end(error);
+        else this.schedule(Math.min(2000, delay * 2));
+      });
+    }, delay * (0.75 + Math.random() * 0.5));
+  }
+
+  async replace(wire: Wire, epoch: bigint, ack: bigint, signal: AbortSignal) {
+    if (epoch <= this.epoch || this.stop.signal.aborted || ack < this.confirmed || ack > this.highestSent) throw new ProtocolViolationError("Rejected PRS1 resume.");
+    this.epoch = epoch;
+    if (this.wire) this.lost(this.wire);
+    await waitWithAbort(wire.lane.write(record(OK, epoch, this.received)), signal);
+    if (epoch !== this.epoch) throw new ProtocolViolationError("Superseded PRS1 attachment.");
+    this.bind(wire, ack);
+  }
+
+  bind(wire: Wire, ack = 0n) {
+    this.stop.signal.throwIfAborted();
+    this.acknowledge(ack);
+    this.cursor = ack;
+    this.wire = wire;
+    this.sending = this.ackPending = this.lastWasAck = false;
+    clearTimeout(this.expiry);
+    this.expiry = undefined;
+    this.notify?.(false);
+    this.pump();
+    void this.read(wire);
+  }
+
+  close(code?: number, reason?: string) { this.end(undefined, { ...(code === undefined ? {} : { code }), ...(reason ? { reason } : {}) }); }
+
+  private end(error?: Error, event: TransportCloseEvent = {}) {
+    if (this.stop.signal.aborted) return;
+    this.stop.abort();
+    clearTimeout(this.expiry);
+    clearTimeout(this.retry);
+    this.unregister?.();
+    if (this.wire) release(this.wire.connection);
+    this.wire = undefined;
+    for (const entry of this.journal.values()) entry.written.reject(error ?? new ConnectionLostError());
+    this.journal.clear();
+    this.incoming.end(error, true);
+    this.terminal.resolve(event);
+  }
+}
+
+/** Use a fresh, authenticated carrier on each dial. PRS1 never falls back to a new logical session. */
+export class ResumableTransport implements ReactiveTransport {
+  readonly id = "prp-resume";
+  private readonly limits: Required<ResumeOptions>;
+  constructor(private readonly carrier: ReactiveTransport, options: ResumeOptions = {}) {
+    this.limits = resolve(options);
+  }
+  connect(signal?: AbortSignal): Promise<TransportConnection> {
+    return handshake(this.carrier, this.limits, signal, async (wire, deadline) => {
+      await waitWithAbort(wire.lane.write(record(START)), deadline);
+      const response = await first(wire, deadline);
+      check(response, ACCEPT, 37);
+      const connection = new LogicalConnection(this.limits, response.slice(5), this.carrier);
+      connection.bind(wire);
+      return connection;
+    });
+  }
+}
+
+/** Keep one registry per trusted endpoint and pass the authenticated principal as scope. */
+export class ResumeRegistry {
+  private readonly sessions = new Map<string, LogicalConnection>();
+  private readonly limits: Required<ResumeOptions>;
+  private readonly stop = new AbortController();
+  constructor(options: ResumeOptions = {}, private readonly maxSessions = 1024) {
+    this.limits = resolve(options);
+    if (!Number.isSafeInteger(maxSessions) || maxSessions <= 0) throw new RangeError("Invalid PRS1 registry capacity.");
+  }
+
+  get size() { return this.sessions.size; }
+
+  /** Only new sessions need runtime.accept. A reattachment returns undefined. */
+  accept(carrier: ReactiveTransport, scope: string): Promise<ReactiveTransport | undefined> {
+    if (!scope.trim()) throw new TypeError("PRS1 requires an authenticated scope.");
+    return handshake(carrier, this.limits, this.stop.signal, async (wire, signal) => {
+      const request = await first(wire, signal);
+      if (request[4] === RESUME) {
+        check(request, RESUME, 53);
+        const connection = this.sessions.get(scope + ":" + request.slice(5, 37).join(","));
+        if (connection) {
+          await connection.replace(wire, position(request, 37), position(request, 45), signal);
+          return;
+        }
+      } else {
+        check(request, START, 5);
+        if (this.size < this.maxSessions) {
+          const token = crypto.getRandomValues(new Uint8Array(32));
+          const key = scope + ":" + token.join(",");
+          const connection = new LogicalConnection(this.limits, token, undefined, () => this.sessions.delete(key));
+          this.sessions.set(key, connection);
+          try {
+            await waitWithAbort(wire.lane.write(record(ACCEPT, token)), signal);
+            connection.bind(wire);
+            return { id: "prp-resume", connect: async () => connection };
+          } catch (error) { connection.close(); throw error; }
+        }
+      }
+      await waitWithAbort(wire.lane.write(record(REJECT)), signal);
+      throw new ConnectionLostError("PRS1 resume unavailable.");
+    });
+  }
+
+  close() {
+    this.stop.abort();
+    for (const session of this.sessions.values()) session.close();
+  }
+}

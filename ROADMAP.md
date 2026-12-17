@@ -53,8 +53,8 @@ Use the results to revisit the 36-byte native PRP/1 header and any allocation ho
 
 ## Phase 7 — continuity and transport evolution
 
-- durable replay journal and acknowledgement semantics;
-- reconnect/resume across physical attachments;
+- persist the in-memory [PRS1 replay journal](RESUME.md) and session state across process restarts;
+- cross-node recovery with ownership transfer and fencing;
 - live transport migration while preserving logical stream identity;
 - negotiated multi-lane scheduling for native-multiplexed transports;
 - optional multi-tab/shared-worker ownership;

@@ -4,6 +4,13 @@ Pure Reactive Protocol (PRP) is a transport-independent reactive protocol/runtim
 
 The package is currently `0.0.1-alpha`; the native wire protocol is **PRP/1**. Package and wire versions are intentionally independent.
 
+For [PRP/1 recovery](RESUME.md), import `ResumableTransport` and
+`ResumeRegistry` from `@byeolnaerim/pure-reactive-protocol/transport`.
+Use `connectWithRuntime(new ResumableTransport(carrier), runtime, { origin: "initiator" })`.
+The acceptor calls `await registry.accept(carrier, authenticatedScope)` on
+each physical connection. Pass a returned transport to `connectWithRuntime`
+with origin `acceptor`. An undefined result means an existing session resumed.
+
 PRP is not an RSocket reimplementation. The native protocol has its own symmetric duplex-stream model, while RSocket 1.0 is provided as a compatibility wire/session that maps onto the same public `ReactiveSession` and RPC profile model.
 
 ## Core model
@@ -167,7 +174,7 @@ This path puts RSocket 1.0 directly on one WebTransport bidirectional byte strea
 
 The compatibility implementation covers RSocket 1.0 setup, periodic client keepalive, request-response, fire-and-forget, request-stream, request-channel, `REQUEST_N`, payload fragmentation/reassembly, cancel/error, metadata push, composite metadata, and routing metadata. Fragmentation is performed before whole-frame encoding, so one logical payload may exceed the 24-bit wire-frame ceiling while each emitted frame stays within the configured frame limit. Incomplete fragmented sequences are bounded by a session-wide byte budget and may be terminated by `CANCEL`/`ERROR` without corrupting the whole connection. Unknown frame types are skipped only when the RSocket IGNORE flag permits it, and requester stream IDs are validated as contiguous `+2` sequences. Lease and resume are not advertised or pretended to be implemented.
 
-Advanced compatibility deployments may tune `maxFrameBytes`, `maxItemBytes`, `maxInFlightReassemblyBytes`, `keepAliveMs`, `lifetimeMs`, and `handshakeTimeoutMs`. The defaults keep these resource/liveness concerns inside the compatibility session rather than leaking fragmentation mechanics into application APIs.
+Advanced compatibility deployments may tune `maxFrameBytes`, `maxItemBytes`, `maxInFlightReassemblyBytes`, `keepAliveMs`, `lifetimeMs`, `handshakeTimeoutMs` and `closeTimeoutMs`. The RSocket close frame has a 500 ms flush deadline by default. Both Native and RSocket check peer silence while a probe write is pending. Each keeps at most one outstanding probe.
 
 Independent Lab runs have passed browser WebSocket and Node TCP interoperability against Spring WebFlux/rsocket-java, including reverse requests, cancellation, >16 MiB logical payload fragmentation, and periodic keepalive. Real browser-to-Java WebTransport execution remains a separate environment gate; the committed transport tests cover stream opening, framing, fragmentation boundaries, and abort cleanup without claiming that network run.
 

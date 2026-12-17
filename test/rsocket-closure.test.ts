@@ -19,6 +19,7 @@ class ManualRSocketTransport implements ReactiveTransport {
   readonly id = "rsocket-closure-manual";
   readonly incoming = new AsyncQueue<Uint8Array>();
   readonly writes: Uint8Array[] = [];
+  blocked?: Promise<void>;
 
   async connect(): Promise<TransportConnection> {
     return {
@@ -27,7 +28,7 @@ class ManualRSocketTransport implements ReactiveTransport {
       openLane: async () => ({
         id: `${this.id}:0`,
         incoming: this.incoming,
-        write: async (frame) => { this.writes.push(frame.slice()); },
+        write: async (frame) => { this.writes.push(frame.slice()); await this.blocked; },
         close: () => { this.incoming.end(); }
       }),
       close: () => { this.incoming.end(); }
@@ -59,6 +60,44 @@ const waitFor = async (predicate: () => boolean, attempts = 100): Promise<void> 
 };
 
 describe("RSocket alpha closure conformance", () => {
+  it("checks the lifetime independently of a blocked KEEPALIVE and coalesces missed probes", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    try {
+      const transport = new ManualRSocketTransport();
+      const session = await connectRSocket(transport, { keepAliveMs: 10, lifetimeMs: 50 });
+      let release!: () => void;
+      transport.blocked = new Promise(resolve => { release = resolve; });
+      await vi.advanceTimersByTimeAsync(35);
+      release();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(transport.writes.map(raw => decodeRSocketFrame(raw).type)).toEqual([RSocketFrameType.SETUP, RSocketFrameType.KEEPALIVE]);
+      transport.blocked = new Promise(() => {});
+      await vi.advanceTimersByTimeAsync(14);
+      expect(session.state).toBe("detached");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("bounds simultaneous closes and rejects a blocked application write", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    try {
+      const transport = new ManualRSocketTransport();
+      const session = await connectRSocket(transport, { closeTimeoutMs: 25 });
+      transport.blocked = new Promise(() => {});
+      const pending = expect(session.signal([], Uint8Array.of(1))).rejects.toThrow("done");
+      await vi.advanceTimersByTimeAsync(1);
+      const closing = session.close("done");
+      expect(session.close()).toBe(closing);
+      await vi.advanceTimersByTimeAsync(25);
+      expect(session.state).toBe("closed");
+      await Promise.all([pending, closing]);
+      expect(transport.writes).toHaveLength(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("sets NEXT on every fragmented PAYLOAD continuation", async () => {
     const transport = new ManualRSocketTransport();
     const session = await connectRSocket(transport, {

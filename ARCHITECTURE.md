@@ -58,7 +58,7 @@ RSocket requester/client keepalive is periodic as required by the compatibility 
 
 ## Session vs connection
 
-A logical session and physical carrier are distinct concepts. Native clean close is explicit; physical loss becomes `detached`. Resume/replay/migration are not yet implemented, so detached alpha sessions terminate pending work instead of pretending transparent recovery exists.
+A logical session and physical carrier are distinct concepts. Native clean close is explicit. Ordinary carrier loss becomes `detached`. A negotiated [PRS1 attachment](RESUME.md) enters `resuming` and retains the existing session until recovery or expiry. Terminal detach still fails pending work.
 
 ## Routed native datagrams
 

@@ -160,7 +160,7 @@ Recent retired streams are tracked with a bounded tombstone set. Stream-ID parit
 
 ## 12. Continuity
 
-Logical session identity is conceptually separate from physical attachment identity. Durable replay/resume and live transport migration are intentionally not advertised in `0.0.1-alpha`; they are post-interoperability work.
+Logical session identity is separate from physical attachment identity. [PRS1](RESUME.md) negotiates `prp.core.resume` v1 on an opt-in reliable lane. It retains bounded state in the current process. Durable restart recovery and live migration are outside v1.
 
 ## Datagram routing profile (`datagram-routing/1`)
 

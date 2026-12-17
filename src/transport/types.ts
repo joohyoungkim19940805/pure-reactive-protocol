@@ -40,6 +40,11 @@ export interface TransportLane {
 
 export interface TransportConnection {
   readonly description: TransportDescription;
+  /** Present only after the PRS1 resume handshake on a native reliable lane. */
+  readonly recovery?: {
+    listen(listener: (paused: boolean) => void): void;
+    interrupt(): void;
+  };
   /** Diagnostic close event. The ordered lane is authoritative for draining protocol input. */
   readonly closed: Promise<TransportCloseEvent>;
   /** Synchronous carrier capability probe. Older transports may omit this and expose only the base lane. */
