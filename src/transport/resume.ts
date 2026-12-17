@@ -228,6 +228,10 @@ class LogicalConnection implements TransportConnection {
       void handshake(this.dial!, this.limits, this.stop.signal, async (wire, signal) => {
         await waitWithAbort(wire.lane.write(record(RESUME, this.token, epoch, this.received)), signal);
         const reply = await first(wire, signal);
+        if (reply[4] === REJECT) {
+          check(reply, REJECT, 5);
+          throw new ProtocolViolationError("PRS1 resume rejected by the target.");
+        }
         check(reply, OK, 21);
         if (position(reply, 5) !== epoch) throw new ProtocolViolationError("Stale PRS1 epoch.");
         this.bind(wire, position(reply, 13));

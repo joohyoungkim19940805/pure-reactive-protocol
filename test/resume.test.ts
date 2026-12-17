@@ -58,7 +58,7 @@ describe("native PRS1", () => {
   it("never starts a fresh session when the new endpoint rejects the token", async () => {
     const { client, carrier, registry, link } = await fixture();
     link.scope = "bob";
-    await expect(migrateSession(client, carrier)).rejects.toThrow();
+    await expect(migrateSession(client, carrier)).rejects.toThrow(/resume rejected/);
     await vi.waitFor(() => expect(client.state).toBe("detached"));
     expect(link.attempts).toBe(2);
     registry.close();
