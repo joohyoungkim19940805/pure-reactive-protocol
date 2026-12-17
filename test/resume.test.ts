@@ -97,6 +97,34 @@ describe("native PRS1", () => {
     registry.close();
   });
 
+  it("preserves the cumulative receipt across repeated transfers while ACKs are lost", async () => {
+    const { client, server, registry, link, carrier } = await fixture(3000);
+    const stream = await client.open();
+    const peer = (await server[Symbol.asyncIterator]().next()).value!;
+    const replies = stream[Symbol.asyncIterator]();
+    const id = client.sessionId;
+    try {
+      await stream.request(40);
+      link.dropAck = true;
+      for (let i = 0; i < 40; i++) {
+        await peer.send(Uint8Array.of(i));
+        expect((await replies.next()).value.data).toEqual(Uint8Array.of(i));
+        if (i % 10 === 9) {
+          await migrateSession(client, carrier);
+          expect(client.sessionId).toBe(id);
+          expect(registry.size).toBe(1);
+        }
+      }
+      link.dropAck = false;
+      await peer.complete();
+      expect((await replies.next()).done).toBe(true);
+      await stream.complete();
+    } finally {
+      await client.close();
+      registry.close();
+    }
+  });
+
   it("expires offline sessions and pending demand without creating a fresh session", async () => {
     const { client, server, registry, link, cut } = await fixture(160);
     const stream = await client.open();

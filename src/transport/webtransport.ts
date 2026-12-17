@@ -12,12 +12,9 @@ import {
   type TransportConnection,
   type TransportLane
 } from "./types";
-import type { WebTransportEndpointOptions } from "./webtransport-endpoint";
+import { connectWebTransport, type WebTransportEndpointOptions } from "./webtransport-endpoint";
 
 export interface WebTransportTransportOptions extends WebTransportEndpointOptions {}
-
-const abortError = (signal?: AbortSignal): unknown =>
-  signal?.reason ?? Object.assign(new Error("Aborted"), { name: "AbortError" });
 
 const isReliableOrdered = (requirements: LaneRequirements): boolean =>
   requirements.reliability === "reliable" && requirements.ordering === "ordered";
@@ -37,27 +34,7 @@ export class WebTransportTransport implements ReactiveTransport {
   constructor(private readonly url: string, private readonly options: WebTransportTransportOptions = {}) {}
 
   async connect(signal?: AbortSignal): Promise<TransportConnection> {
-    const WebTransportCtor = this.options.webTransportCtor ?? globalThis.WebTransport;
-    if (!WebTransportCtor) throw new TransportUnavailableError("WebTransport is not available in this runtime.");
-    if (signal?.aborted) throw abortError(signal);
-
-    const transport = new WebTransportCtor(this.url, this.options.options);
-    void transport.closed.catch(() => {});
-    let rejectAbort!: (reason?: unknown) => void;
-    const abortedPromise = new Promise<never>((_resolve, reject) => { rejectAbort = reject; });
-    const aborted = () => rejectAbort(abortError(signal));
-    signal?.addEventListener("abort", aborted, { once: true });
-
-    try {
-      if (signal?.aborted) aborted();
-      await Promise.race([transport.ready, abortedPromise]);
-    } catch (error) {
-      try { transport.close({ reason: "connection failed" }); } catch { /* best effort */ }
-      throw error;
-    } finally {
-      signal?.removeEventListener("abort", aborted);
-    }
-
+    const transport = await connectWebTransport(this.url, this.options, signal);
     const closed = deferred<TransportCloseEvent>();
     void transport.closed.then(
       (info) => closed.resolve({

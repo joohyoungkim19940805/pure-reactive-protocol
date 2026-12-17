@@ -49,6 +49,34 @@ The Java registry serializes events per session on a bounded number of shared wo
 
 **Upgrade from individual .prs files** — Stop every old writer and back up the directory before first use. On first access the store imports live records, publishes the journal atomically and removes the imported legacy files. Never mix old and new writers. To roll back, stop the new writers and restore a compatible backup. The PRP/1 wire format is unchanged.
 
+## Storage choices for Java acceptors
+
+A registry with no store retains state only in its JVM. Route a returning client to that process. A hard restart in this mode loses the session. The TypeScript initiator keeps the same PRS1 wire and supplies its cumulative receive position at every reattachment.
+
+Java also offers optional stores for acceptors on separate hosts. Add the relevant driver to the application alongside PRP. No database driver is required by the in-memory and file implementations.
+
+| Store | Application dependency | Setup |
+| --- | --- | --- |
+| `MongoResumeStore` | `org.mongodb:mongodb-driver-reactivestreams` | Supply a dedicated `MongoCollection<Document>`. Initialization creates a TTL index. Use a journaled deployment and allow at most 15 MiB per checkpoint including changes. |
+| `PostgresResumeStore` | `org.postgresql:r2dbc-postgresql` and a pool such as `io.r2dbc:r2dbc-pool` | Supply an auto-commit `ConnectionFactory` with synchronous commits. Initialization creates `prp_sessions` and an expiry index in the current schema. Schedule `purgeExpired()` to reclaim expired rows. |
+
+```java
+var store = new PostgresResumeStore(pool);
+// Or use new MongoResumeStore(database.getCollection("prp_sessions"))
+return store.initialize().thenApply(ignored ->
+    new ResumableTransport.Registry(4096, limits, store, recoveryAcceptor));
+```
+
+Finish initialization before advertising readiness. The application owns the client or pool and must keep it alive through session shutdown. Use the same cluster, collection or schema, synchronized clocks and compatible limits on all instances. Expiry applies even before physical cleanup. Contending owners update the same live revision conditionally. A stale owner cannot retire the next revision. Database acknowledgement, failover and backup policies determine recovery after infrastructure loss.
+
+The registry uses asynchronous load and CAS. Legacy synchronous implementations run on bounded storage workers. An incoming ACK only prunes already committed outbound data. Adjacent ACKs share a flush scheduled for 5 ms later or the next write, whichever runs first. A receiver still commits before delivering or acknowledging a new DATA record. Idle renewals skip a tick when a recent write already refreshed the lease.
+
+Stores implementing `ResumeStore.Incremental` atomically append ordered changes to a full image. Each change records current positions, changed or removed streams, and newly journaled frames. Restore applies cumulative receipts without replaying application callbacks. The writer starts a fresh base on transfer, after 32 deltas, or sooner to respect the byte budget. Other stores continue receiving full images.
+
+For file upgrades, stop writers and back up the directory first. The new reader accepts full PRJ1 records. Negative on-disk revisions now mark append records and require the new reader. Do not mix these writers with older binaries. Rollback requires a compatible backup.
+
 ## TypeScript initiator
 
 Automatic redial uses the carrier factory supplied to `ResumableTransport`. For a planned transfer, import `migrateSession` from `@byeolnaerim/pure-reactive-protocol/core` and call `await migrateSession(session, nextCarrier)` on a ready initiator. Pass a fresh, trusted physical carrier in the same recovery domain. The client sends its bearer token to that target and keeps using it for later reconnects. It never falls back to a new logical session if recovery fails.
+
+For a browser connection, set `handshakeRetries: 1` or `2` in the PRP transport options to retry a rejected WebTransport `ready` promise with jitter. The default is zero. Both native and RSocket adapters share this behavior. The browser exposes a generic WebTransportError, so a permanent rejection can also consume the extra attempt. Pass an AbortSignal to bound the entire operation. Stream creation and protocol writes are never retried by this option.

@@ -208,6 +208,62 @@ describe("WebTransport carriers", () => {
   );
 });
 
+describe.each([
+  { name: "native", Transport: WebTransportTransport },
+  { name: "RSocket", Transport: RSocketWebTransportTransport }
+])("$name WebTransport opening retries", ({ Transport }) => {
+  it("uses one connection by default and retries only before ready when opted in", async () => {
+    let attempts = 0;
+    const close = vi.fn();
+    const error = new DOMException("Opening handshake failed.", "WebTransportError");
+    class Flaky extends MockWebTransport {
+      override readonly ready = ++attempts < 3 ? Promise.reject(error) : Promise.resolve();
+      override close = close;
+    }
+    const webTransportCtor = Flaky as unknown as typeof WebTransport;
+    await expect(new Transport("https://localhost/", { webTransportCtor }).connect()).rejects.toBe(error);
+    expect(attempts).toBe(1);
+    const connection = await new Transport("https://localhost/", { webTransportCtor, handshakeRetries: 1 }).connect();
+    expect(attempts).toBe(3);
+    expect(close).toHaveBeenCalledTimes(2);
+    await connection.close();
+  });
+
+  it("stops at the configured bound and never retries permission errors", async () => {
+    let error = new DOMException("handshake failed", "WebTransportError");
+    const close = vi.fn();
+    class Failed extends MockWebTransport {
+      override readonly ready = Promise.reject(error);
+      override close = close;
+    }
+    const transport = new Transport("https://localhost/", {
+      webTransportCtor: Failed as unknown as typeof WebTransport, handshakeRetries: 1
+    });
+    await expect(transport.connect()).rejects.toBe(error);
+    expect(close).toHaveBeenCalledTimes(2);
+    error = new DOMException("denied", "SecurityError");
+    await expect(transport.connect()).rejects.toBe(error);
+    expect(close).toHaveBeenCalledTimes(3);
+  });
+
+  it("cancels the backoff without creating another carrier", async () => {
+    const closed = deferred<void>();
+    const close = vi.fn(() => closed.resolve());
+    class Failed extends MockWebTransport {
+      override readonly ready = Promise.reject(new DOMException("Failed", "WebTransportError"));
+      override close = close;
+    }
+    const controller = new AbortController();
+    const opening = new Transport("https://localhost/", {
+      webTransportCtor: Failed as unknown as typeof WebTransport, handshakeRetries: 2
+    }).connect(controller.signal);
+    await closed.promise;
+    controller.abort();
+    await expect(opening).rejects.toBe(controller.signal.reason);
+    expect(close).toHaveBeenCalledTimes(1);
+  });
+});
+
 describe("native WebTransport shutdown", () => {
   it("aborts a native attachment while its first stream is opening and releases a late stream", async () => {
     const started = deferred<void>();

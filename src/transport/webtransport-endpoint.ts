@@ -1,13 +1,42 @@
+import { waitWithAbort } from "../core/async-queue";
 import { TransportUnavailableError } from "../core/errors";
 import type { ByteStreamEndpoint } from "./byte-stream";
 
 export interface WebTransportEndpointOptions {
   readonly options?: WebTransportOptions;
+  /** Extra attempts for WebTransportError before ready. Disabled by default. Shares the caller's deadline. */
+  readonly handshakeRetries?: 0 | 1 | 2;
   readonly webTransportCtor?: typeof WebTransport;
 }
 
-const abortError = (signal?: AbortSignal): unknown =>
-  signal?.reason ?? Object.assign(new Error("Aborted"), { name: "AbortError" });
+/** Retry only the physical handshake. Never repeat stream creation or a protocol write. */
+export async function connectWebTransport(url: string, options: WebTransportEndpointOptions, signal?: AbortSignal) {
+  const WebTransportCtor = options.webTransportCtor ?? globalThis.WebTransport;
+  if (!WebTransportCtor) throw new TransportUnavailableError("WebTransport is not available in this runtime.");
+  const retries = options.handshakeRetries ?? 0;
+  if (retries !== 0 && retries !== 1 && retries !== 2) throw new RangeError("Invalid WebTransport handshake retry count.");
+  for (let attempt = 0; ; attempt++) {
+    signal?.throwIfAborted();
+    const transport = new WebTransportCtor(url, options.options);
+    void transport.closed.catch(() => {});
+    try {
+      await waitWithAbort(transport.ready, signal);
+      signal?.throwIfAborted();
+      return transport;
+    } catch (error) {
+      try { transport.close({ reason: "connection failed" }); } catch { /* best effort */ }
+      signal?.throwIfAborted();
+      if (attempt >= retries || !(error instanceof Error) || error.name !== "WebTransportError") throw error;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        const delay = (75 + Math.random() * 50) * 2 ** attempt;
+        await waitWithAbort(new Promise<void>(resolve => { timer = setTimeout(resolve, delay); }), signal);
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+  }
+}
 
 /** Opens one reliable bidirectional WebTransport stream as an ordered byte-stream endpoint. */
 export const openWebTransportBidirectionalEndpoint = async (
@@ -15,21 +44,10 @@ export const openWebTransportBidirectionalEndpoint = async (
   options: WebTransportEndpointOptions = {},
   signal?: AbortSignal
 ): Promise<ByteStreamEndpoint> => {
-  const WebTransportCtor = options.webTransportCtor ?? globalThis.WebTransport;
-  if (!WebTransportCtor) throw new TransportUnavailableError("WebTransport is not available in this runtime.");
-  if (signal?.aborted) throw abortError(signal);
-
-  const transport = new WebTransportCtor(url, options.options);
-  void transport.closed.catch(() => {});
-  let rejectAbort!: (reason?: unknown) => void;
-  const abortedPromise = new Promise<never>((_resolve, reject) => { rejectAbort = reject; });
-  const aborted = () => rejectAbort(abortError(signal));
-  signal?.addEventListener("abort", aborted, { once: true });
-
+  const transport = await connectWebTransport(url, options, signal);
   try {
-    if (signal?.aborted) aborted();
-    await Promise.race([transport.ready, abortedPromise]);
-    const stream = await Promise.race([transport.createBidirectionalStream(), abortedPromise]);
+    signal?.throwIfAborted();
+    const stream = await waitWithAbort(transport.createBidirectionalStream(), signal);
     return {
       readable: stream.readable,
       writable: stream.writable,
@@ -38,7 +56,5 @@ export const openWebTransportBidirectionalEndpoint = async (
   } catch (error) {
     try { transport.close({ reason: "connection failed" }); } catch { /* best effort */ }
     throw error;
-  } finally {
-    signal?.removeEventListener("abort", aborted);
   }
 };
