@@ -111,13 +111,22 @@ class LogicalConnection implements TransportConnection {
   private expiry: ReturnType<typeof setTimeout> | undefined;
   private retry: ReturnType<typeof setTimeout> | undefined;
   private notify?: (paused: boolean) => void;
+  private migration: Deferred<void> | undefined;
   readonly recovery = {
+    migrate: (target: ReactiveTransport) => {
+      if (!this.wire || !this.dial || this.migration || this.stop.signal.aborted)
+        throw new ConnectionLostError("Cannot migrate an inactive PRS1 connection.");
+      const pending = this.migration = deferred<void>();
+      this.dial = target;
+      this.lost(this.wire);
+      return pending.promise;
+    },
     listen: (notify: (paused: boolean) => void) => { this.notify = notify; if (this.expiry !== undefined) notify(true); },
     interrupt: () => { if (this.wire) this.lost(this.wire); }
   };
 
   constructor(private readonly limits: Required<ResumeOptions>, private readonly token: Uint8Array,
-              private readonly dial?: ReactiveTransport, private readonly unregister?: () => void) {
+              private dial?: ReactiveTransport, private readonly unregister?: () => void) {
     this.incoming = new IncomingFrameQueue(limits.maxFrameBytes);
   }
 
@@ -246,6 +255,8 @@ class LogicalConnection implements TransportConnection {
     this.sending = this.ackPending = this.lastWasAck = false;
     clearTimeout(this.expiry);
     this.expiry = undefined;
+    this.migration?.resolve();
+    this.migration = undefined;
     this.notify?.(false);
     this.pump();
     void this.read(wire);
@@ -256,6 +267,8 @@ class LogicalConnection implements TransportConnection {
   private end(error?: Error, event: TransportCloseEvent = {}) {
     if (this.stop.signal.aborted) return;
     this.stop.abort();
+    this.migration?.reject(error ?? new ConnectionLostError());
+    this.migration = undefined;
     clearTimeout(this.expiry);
     clearTimeout(this.retry);
     this.unregister?.();

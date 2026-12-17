@@ -150,6 +150,7 @@ export interface SessionIntegration {
   registerSignalAcceptor(acceptor: SignalAcceptor): () => void;
   registerDatagramAcceptor(acceptor: DatagramAcceptor): () => void;
   capabilities(): CapabilitySet;
+  migrate?(carrier: ReactiveTransport): Promise<void>;
 }
 
 const randomId = (): string => {
@@ -371,6 +372,12 @@ class ReactiveSessionImpl implements ReactiveSession {
     registerAcceptor: (acceptor) => { this.acceptors.add(acceptor); return () => this.acceptors.delete(acceptor); },
     registerSignalAcceptor: (acceptor) => { this.signalAcceptors.add(acceptor); return () => this.signalAcceptors.delete(acceptor); },
     registerDatagramAcceptor: (acceptor) => { this.datagramAcceptors.add(acceptor); return () => this.datagramAcceptors.delete(acceptor); },
+    migrate: async carrier => {
+      const recovery = this.connection?.recovery;
+      if (this.origin !== "initiator" || this.state !== "ready" || this.closing || !recovery?.migrate)
+        throw new ConnectionLostError("Migration requires a ready PRS1 initiator.");
+      await recovery.migrate(carrier);
+    },
     capabilities: () => this.negotiated
   };
 
@@ -1358,6 +1365,13 @@ export const registerStreamAcceptor = (session: ReactiveSession, acceptor: Strea
 export const registerSignalAcceptor = (session: ReactiveSession, acceptor: SignalAcceptor): (() => void) => internal(session).registerSignalAcceptor(acceptor);
 export const registerDatagramAcceptor = (session: ReactiveSession, acceptor: DatagramAcceptor): (() => void) => internal(session).registerDatagramAcceptor(acceptor);
 export const getNegotiatedCapabilities = (session: ReactiveSession): CapabilitySet => internal(session).capabilities();
+
+/** Move a live PRS1 initiator to a trusted carrier in the same recovery domain. */
+export async function migrateSession(session: ReactiveSession, carrier: ReactiveTransport): Promise<void> {
+  const integration = internal(session);
+  if (!integration.migrate) throw new ConnectionLostError("Session does not support migration.");
+  await integration.migrate(carrier);
+}
 
 export const connectWithRuntime = async (
   transport: ReactiveTransport,

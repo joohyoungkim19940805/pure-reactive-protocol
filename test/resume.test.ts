@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { connectWithRuntime, createRuntime } from "../src/core";
+import { connectWithRuntime, createRuntime, migrateSession } from "../src/core";
 import { createMemoryTransportPair, ResumableTransport, ResumeRegistry, type TransportConnection } from "../src/transport";
 
 async function fixture(windowMs = 1500, maxJournalFrames = 512) {
@@ -34,10 +34,36 @@ async function fixture(windowMs = 1500, maxJournalFrames = 512) {
     }
   };
   const client = await connectWithRuntime(new ResumableTransport(carrier, { windowMs, maxJournalFrames }), runtime, { origin: "initiator" });
-  return { client, server: await server, registry, link, cut: () => current.close() };
+  return { client, server: await server, registry, link, carrier, cut: () => current.close() };
 }
 
 describe("native PRS1", () => {
+  it("moves one initiator to a new carrier and keeps it for later redials", async () => {
+    const { client, server, carrier, registry, cut } = await fixture();
+    const target = { id: "secondary", connect: vi.fn(carrier.connect) };
+    const states: string[] = [];
+    client.onStateChange(state => states.push(state));
+    await expect(migrateSession(server, target)).rejects.toThrow(/initiator/);
+    const moving = migrateSession(client, target);
+    await expect(migrateSession(client, target)).rejects.toThrow(/ready/);
+    await moving;
+    expect(client.sessionId).toBe(server.sessionId);
+    await cut();
+    await vi.waitFor(() => expect(states).toEqual(["resuming", "ready", "resuming", "ready"]));
+    expect(target.connect).toHaveBeenCalledTimes(2);
+    await client.close();
+    registry.close();
+  });
+
+  it("never starts a fresh session when the new endpoint rejects the token", async () => {
+    const { client, carrier, registry, link } = await fixture();
+    link.scope = "bob";
+    await expect(migrateSession(client, carrier)).rejects.toThrow();
+    await vi.waitFor(() => expect(client.state).toBe("detached"));
+    expect(link.attempts).toBe(2);
+    registry.close();
+  });
+
   it("replays a missing DATA, suppresses an acknowledged delivery with a lost ACK and keeps demand on both halves", async () => {
     const { client, server, registry, link, cut } = await fixture();
     expect(client.supports("prp.core.resume")).toBe(true);

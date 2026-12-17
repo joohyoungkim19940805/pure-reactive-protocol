@@ -44,6 +44,7 @@ export interface TransportConnection {
   readonly recovery?: {
     listen(listener: (paused: boolean) => void): void;
     interrupt(): void;
+    migrate?(carrier: ReactiveTransport): Promise<void>;
   };
   /** Diagnostic close event. The ordered lane is authoritative for draining protocol input. */
   readonly closed: Promise<TransportCloseEvent>;

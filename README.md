@@ -10,6 +10,8 @@ Use `connectWithRuntime(new ResumableTransport(carrier), runtime, { origin: "ini
 The acceptor calls `await registry.accept(carrier, authenticatedScope)` on
 each physical connection. Pass a returned transport to `connectWithRuntime`
 with origin `acceptor`. An undefined result means an existing session resumed.
+Use `migrateSession(session, nextCarrier)` from the core entry point for a
+planned transfer to a trusted Java server with shared recovery state.
 
 PRP is not an RSocket reimplementation. The native protocol has its own symmetric duplex-stream model, while RSocket 1.0 is provided as a compatibility wire/session that maps onto the same public `ReactiveSession` and RPC profile model.
 

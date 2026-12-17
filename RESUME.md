@@ -2,7 +2,7 @@
 
 Recovery is opt-in at both ends. Use a dedicated endpoint over authenticated, confidential transport. The initiator wraps a factory that creates a **fresh** physical connection on each dial. The acceptor keeps a bounded registry and passes a server-derived tenant and authenticated principal as the scope. Do not put the token in a URL, log, trace or persistent browser storage. A valid token is a bearer secret within that scope.
 
-After the PRS1 preface the peers exchange normal PRP/1 HELLO and WELCOME and must negotiate `prp.core.resume` v1. Reattachment skips HELLO and WELCOME. It reuses the same PRP session, stream IDs, demand, cancellation, fragmentation buffers, half-close state and application subscriptions. While the public state is `resuming`, the existing logical writer can wait for recovery. Application timeouts and cancellation still apply. Explicit close terminates recovery. Ordinary transports, native datagrams and the RSocket compatibility wire do not acquire this behavior.
+After the PRS1 preface the peers exchange normal PRP/1 HELLO and WELCOME and must negotiate `prp.core.resume` v1. Reattachment skips HELLO and WELCOME. On the same live instance it reuses the same PRP session, stream IDs, demand, cancellation, fragmentation buffers, half-close state and application subscriptions. While the public state is `resuming`, the existing logical writer can wait for recovery. Application timeouts and cancellation still apply. Explicit close terminates recovery. Ordinary transports, native datagrams and the RSocket compatibility wire do not acquire this behavior.
 
 ## Wire format
 
@@ -26,4 +26,25 @@ Each writer retains the exact encoded bytes until cumulative receipt. An ACK can
 
 Defaults are 512 retained frames or 32 MiB per direction, a 30 second recovery window and a 5 second attempt timeout. Dial attempts use exponential backoff from 100 ms to 2 s with 25% jitter. The recovery window starts on detected physical loss or local peer timeout. It is additional to peer detection time. Size the registry and per-session caps for the deployment. Set the physical record limit to at least the maximum encoded PRP frame plus 13 bytes, and at least 53 bytes for the preface.
 
-Explicit rejection, malformed records, exhausted replay budget or an expired window fail closed. A clean PRP CLOSE retires the session. The journal lives in process memory. Reconnect to the same server instance. Process loss, migration, storage-backed recovery and application-level exactly-once effects are outside this version. Use application idempotency keys when retrying operations after terminal failure.
+Explicit rejection, malformed records, exhausted replay budget or an expired window fail closed. A clean PRP CLOSE retires the session. The default Java registry and the TypeScript acceptor keep state in process memory. Use a sticky route in this mode.
+
+## Java server restart and transfer
+
+For PRP/1 acceptors that can share a private recovery directory, construct one registry per endpoint on each Java server.
+
+```java
+var registry = new ResumableTransport.Registry(128, limits,
+    new FileResumeStore(directory), recoveryAcceptor);
+```
+
+Use the same endpoint, identity scope, protocol settings, extensions and recovery limits on each instance. Include the tenant, authenticated principal and endpoint in the scope. Authenticate every carrier. Do not share a directory with untrusted writers. The key is a digest of the scope and random token. The images contain protocol data, including attributes and unacknowledged payloads. Protect them like the original traffic.
+
+Pass **every** present registry result to `runtime.accept`. An in-process reattachment returns empty. After a restart or transfer the runtime reconstructs the session locally from its bootstrap and checks the encoded WELCOME before replying OK. The peer receives no second handshake. The acceptor restores sequence positions, stream identities, credits, half-closes, partial inbound items and unacknowledged frames. The supplied `StreamAcceptor` binds fresh subscribers to surviving streams, including server-initiated streams. A declined stream is cancelled. Use stream attributes and durable application state to rebind safely. A callback, pending application task or external transaction cannot move between JVMs. Already received messages are never rerun. Use application receipts and idempotency keys for business effects.
+
+The registry commits a bounded checkpoint before acknowledging input or attempting output. The complete image must fit `maxJournalBytes`, including any outbound fragmented item. Registry shutdown preserves live checkpoints for the window. Explicit session CLOSE retires them. Owners renew idle state and a successful conditional update fences earlier writers. After a hard crash the deadline counts from the last successful write or renewal. Keep server clocks synchronized. The client must remain alive and reconnect before expiry.
+
+`FileResumeStore` requires cross-process file locking and atomic file replacement in one directory. It persists on virtual threads and checks expiry on access. Active writes trigger periodic cleanup. Call `purgeExpired()` during long idle periods if needed. This reference store forces a file write for each update. Measure storage latency and capacity before enabling it at scale. Implement `ResumeStore` for another shared backend with atomic revision checks and expiry.
+
+## TypeScript initiator
+
+Automatic redial uses the carrier factory supplied to `ResumableTransport`. For a planned transfer, import `migrateSession` from `@byeolnaerim/pure-reactive-protocol/core` and call `await migrateSession(session, nextCarrier)` on a ready initiator. Pass a fresh, trusted physical carrier in the same recovery domain. The client sends its bearer token to that target and keeps using it for later reconnects. It never falls back to a new logical session if recovery fails.
