@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { connectWithRuntime, createRuntime } from "../src/core";
 import { createMemoryTransportPair, ResumableTransport, ResumeRegistry, type TransportConnection } from "../src/transport";
 
-async function fixture(windowMs = 1500) {
+async function fixture(windowMs = 1500, maxJournalFrames = 512) {
   const registry = new ResumeRegistry({ windowMs }, 1);
   const runtime = createRuntime({ compactFrames: true, closeTimeoutMs: 30 });
   let server!: ReturnType<typeof connectWithRuntime>, current!: TransportConnection;
@@ -33,7 +33,7 @@ async function fixture(windowMs = 1500) {
       };
     }
   };
-  const client = await connectWithRuntime(new ResumableTransport(carrier, { windowMs }), runtime, { origin: "initiator" });
+  const client = await connectWithRuntime(new ResumableTransport(carrier, { windowMs, maxJournalFrames }), runtime, { origin: "initiator" });
   return { client, server: await server, registry, link, cut: () => current.close() };
 }
 
@@ -80,6 +80,29 @@ describe("native PRS1", () => {
     await vi.waitFor(() => expect([client.state, server.state]).toEqual(["detached", "detached"]));
     await pending;
     expect(registry.size).toBe(0);
+    registry.close();
+  });
+
+  it("fails closed when an unacknowledged frame fills the journal", async () => {
+    const { client, registry, link } = await fixture(1500, 2);
+    link.dropData = true;
+    await client.signal();
+    await client.signal();
+    await expect(client.signal()).rejects.toThrow(/budget/);
+    expect(client.state).toBe("detached");
+    registry.close();
+  });
+
+  it("cancels recovery on explicit close", async () => {
+    const { client, registry, link, cut } = await fixture();
+    link.offline = true;
+    await cut();
+    await vi.waitFor(() => expect(client.state).toBe("resuming"));
+    await client.close();
+    link.offline = false;
+    await new Promise(resolve => setTimeout(resolve, 180));
+    expect(client.state).toBe("closed");
+    expect(link.attempts).toBe(1);
     registry.close();
   });
 
