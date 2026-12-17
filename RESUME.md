@@ -43,7 +43,11 @@ Pass **every** present registry result to `runtime.accept`. An in-process reatta
 
 The registry commits a bounded checkpoint before acknowledging input or attempting output. The complete image must fit `maxJournalBytes`, including any outbound fragmented item. Registry shutdown preserves live checkpoints for the window. Explicit session CLOSE retires them. Owners renew idle state and a successful conditional update fences earlier writers. After a hard crash the deadline counts from the last successful write or renewal. Keep server clocks synchronized. The client must remain alive and reconnect before expiry.
 
-`FileResumeStore` requires cross-process file locking and atomic file replacement in one directory. It persists on virtual threads and checks expiry on access. Active writes trigger periodic cleanup. Call `purgeExpired()` during long idle periods if needed. This reference store forces a file write for each update. Measure storage latency and capacity before enabling it at scale. Implement `ResumeStore` for another shared backend with atomic revision checks and expiry.
+The Java registry serializes events per session on a bounded number of shared workers. It suspends only the affected session until `ResumeStore.compareAndSetAsync` completes. Implementations must commit before reporting success. The default adapter runs synchronous CAS on a bounded worker pool. Database and filesystem latency still count toward protocol deadlines.
+
+`FileResumeStore` needs a private directory with cross-process locking and atomic replacement. It appends checksummed records to `sessions.prj`, groups commits under `sessions.lock` and forces the journal before completing writes. A full queue (8,192 entries or 64 MiB) rejects the write. Expiry is checked on access. Compaction discards obsolete images. Call `purgeExpired()` for idle cleanup. Protect the entire directory, including temporary files and previous versions of session data.
+
+**Upgrade from individual .prs files** — Stop every old writer and back up the directory before first use. On first access the store imports live records, publishes the journal atomically and removes the imported legacy files. Never mix old and new writers. To roll back, stop the new writers and restore a compatible backup. The PRP/1 wire format is unchanged.
 
 ## TypeScript initiator
 
