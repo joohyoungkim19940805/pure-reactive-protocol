@@ -17,6 +17,12 @@ Each record occupies one message on a reliable ordered lane. A byte stream retai
 | 5 REJECT | empty | Refuse admission or an unknown session |
 | 6 DATA | position, complete encoded PRP frame | Deliver one reliable frame |
 | 7 ACK | received | Cumulative receipt for the opposite direction |
+| 8 PROBE | nonzero unsigned 64-bit ID | Check this attachment without advancing replay state |
+| 9 REPLY | same ID | Answer a PROBE on the current attachment |
+
+Peers that negotiate `prp.core.resume.probes` v1 in HELLO and WELCOME use these two 13-byte control records for idle checks. The ID is big-endian. Each attachment has at most one outstanding probe per direction. An unsolicited or mismatched REPLY is invalid. A replacement starts with fresh probe state. With an older peer the original sequenced PRP PING/PONG path remains active.
+
+PROBE and REPLY share the ordered physical writer but have no DATA position, PRP sequence, ACK or checkpoint. Receiving a probe or its matching reply demonstrates transport activity only. Neither a live attachment nor an ACK commits an application transaction. Storage waits do not pause the peer timer or extend RPC deadlines. A saturated carrier or exhausted bounded receive window can still prevent control delivery. Ordinary records still wait for durable state before delivery or transmission.
 
 Each direction assigns positions starting at one, including bootstrap, PING and terminal frames. A receiver admits only its next position to the bounded logical input queue. It acknowledges the highest contiguous admitted position. ACKs do not acknowledge other ACKs. Receipt confirms acceptance into the live session. It gives no guarantee that an application transaction committed.
 

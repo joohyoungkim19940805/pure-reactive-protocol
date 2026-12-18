@@ -36,6 +36,7 @@ import { BEST_EFFORT_UNORDERED_LANE, RELIABLE_ORDERED_LANE, type ReactiveTranspo
 const SESSION_ID = "prp.session.id";
 const ERROR_CODE = "prp.error.code";
 const FRAGMENTATION_CAPABILITY_ID = "prp.core.fragmentation";
+const RESUME_PROBES = "prp.core.resume.probes";
 const MAX_U64 = 0xffffffffffffffffn;
 const MAX_ERROR_REASON_BYTES = 1024;
 const encoder = new TextEncoder();
@@ -486,6 +487,8 @@ class ReactiveSessionImpl implements ReactiveSession {
 
       if (this.connection.recovery) {
         this.offeredCapabilities = [...this.offeredCapabilities, { id: "prp.core.resume", minVersion: 1, maxVersion: 1 }];
+        if (this.connection.recovery.probes)
+          this.offeredCapabilities = [...this.offeredCapabilities, { id: RESUME_PROBES, minVersion: 1, maxVersion: 1 }];
         this.connection.recovery.listen(paused => {
           this.recovering = paused;
           if (!paused) this.lastInboundAt = performance.now();
@@ -1073,6 +1076,7 @@ class ReactiveSessionImpl implements ReactiveSession {
     });
     const liveness = this.negotiated.get(CORE_LIVENESS_CAPABILITY_ID);
     if (!liveness) throw new CapabilityMismatchError(`Required capability was not negotiated: ${CORE_LIVENESS_CAPABILITY_ID}`);
+    if (this.negotiated.has(RESUME_PROBES)) this.connection?.recovery?.probes?.enable();
     try { decodeLivenessParameters(liveness.remote.parameters); }
     catch (cause) { throw new ProtocolViolationError("Remote prp.core.liveness parameters are malformed.", { cause }); }
   }
@@ -1249,9 +1253,15 @@ class ReactiveSessionImpl implements ReactiveSession {
     this.stopLiveness();
     let probePending = false;
     let probedInboundAt = -1;
+    const probes = this.negotiated.has(RESUME_PROBES) ? this.connection?.recovery?.probes : undefined;
     const tick = (): void => {
       if (this.sessionState !== "ready") return;
       if (this.recovering) return this.scheduleLiveness(tick);
+      if (probes) {
+        probes.check(this.runtime.liveness.intervalMs, this.runtime.liveness.timeoutMs);
+        if (this.sessionState === "ready") this.scheduleLiveness(tick);
+        return;
+      }
       const silentFor = performance.now() - this.lastInboundAt;
       if (silentFor >= this.runtime.liveness.timeoutMs) {
         if (this.connection?.recovery) {

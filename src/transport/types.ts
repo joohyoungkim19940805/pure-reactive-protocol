@@ -44,6 +44,11 @@ export interface TransportConnection {
   readonly recovery?: {
     listen(listener: (paused: boolean) => void): void;
     interrupt(): void;
+    /** PRS1 attachment probes, usable only after bilateral negotiation. */
+    readonly probes?: {
+      enable(): void;
+      check(intervalMs: number, timeoutMs: number): void;
+    };
     /** Drain through the final PRS1 position before releasing a closing carrier. */
     awaitCloseReceipt?(): Promise<void>;
     migrate?(carrier: ReactiveTransport): Promise<void>;

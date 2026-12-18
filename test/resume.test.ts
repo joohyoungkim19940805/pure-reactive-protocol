@@ -2,11 +2,11 @@ import { describe, expect, it, vi } from "vitest";
 import { connectWithRuntime, createRuntime, migrateSession } from "../src/core";
 import { createMemoryTransportPair, ResumableTransport, ResumeRegistry, type TransportConnection } from "../src/transport";
 
-async function fixture(windowMs = 1500, maxJournalFrames = 512, onInterruption = vi.fn()) {
+async function fixture(windowMs = 1500, maxJournalFrames = 512, onInterruption = vi.fn(), legacy = false) {
   const registry = new ResumeRegistry({ windowMs }, 1);
-  const runtime = createRuntime({ compactFrames: true, closeTimeoutMs: 30 });
+  const runtime = createRuntime({ compactFrames: true, closeTimeoutMs: 30, liveness: { intervalMs: 2000, timeoutMs: 8000 } });
   let server!: ReturnType<typeof connectWithRuntime>, current!: TransportConnection;
-  const link = { dropData: false, dropAck: false, offline: false, scope: "alice", delivered: 0, attempts: 0 };
+  const link = { dropData: false, dropAck: false, probes: 0, blockProbes: false, badReply: false, offline: false, scope: "alice", delivered: 0, attempts: 0 };
   const carrier = {
     id: "test",
     async connect() {
@@ -22,6 +22,11 @@ async function fixture(windowMs = 1500, maxJournalFrames = 512, onInterruption =
         async openLane() {
           const lane = await connection.openLane();
           return { ...lane, write: async (frame: Uint8Array) => {
+            if (frame[4] === 8 || frame[4] === 9) {
+              link.probes++;
+              if (link.blockProbes) return new Promise<void>(() => {});
+              if (link.badReply) { frame[4] = 9; frame.fill(0, 5); }
+            }
             if (frame[4] === 6) {
               if (link.dropData) return;
               link.delivered++;
@@ -33,11 +38,75 @@ async function fixture(windowMs = 1500, maxJournalFrames = 512, onInterruption =
       };
     }
   };
-  const client = await connectWithRuntime(new ResumableTransport(carrier, { windowMs, maxJournalFrames, onInterruption }), runtime, { origin: "initiator" });
+  const resumable = new ResumableTransport(carrier, { windowMs, maxJournalFrames, onInterruption });
+  const client = await connectWithRuntime(legacy ? {
+    id: resumable.id,
+    async connect(signal?: AbortSignal) {
+      const connection = await resumable.connect(signal);
+      // A pre-extension runtime offers resume v1 without the probe capability.
+      delete (connection.recovery as { probes?: unknown }).probes;
+      return connection;
+    }
+  } : resumable, runtime, { origin: "initiator" });
   return { client, server: await server, registry, link, carrier, cut: () => current.close() };
 }
 
 describe("native PRS1", () => {
+  it("keeps attachment probes out of the journal even when receipts stop", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, server, registry, link } = await fixture(1500, 2);
+      expect(client.supports("prp.core.resume.probes")).toBe(true);
+      link.dropAck = true;
+      const delivered = link.delivered;
+      await vi.advanceTimersByTimeAsync(24_000);
+      expect(link.probes).toBeGreaterThan(4);
+      expect(link.delivered).toBe(delivered);
+      expect([client.state, server.state]).toEqual(["ready", "ready"]);
+      registry.close();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("still interrupts a silent attachment at eight seconds with a blocked probe write", async () => {
+    vi.useFakeTimers();
+    try {
+      const { server, registry, link } = await fixture();
+      link.blockProbes = true;
+      link.offline = true;
+      await vi.advanceTimersByTimeAsync(7999);
+      expect(server.state).toBe("ready");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(server.state).toBe("resuming");
+      expect(link.probes).toBe(1);
+      registry.close();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("rejects a zero probe reply and never counts it as peer activity", async () => {
+    vi.useFakeTimers();
+    try {
+      const { server, registry, link } = await fixture();
+      link.badReply = true;
+      await vi.advanceTimersByTimeAsync(4100);
+      expect(server.state).toBe("detached");
+      expect(registry.size).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("keeps the journaled PRP ping path when only one endpoint supports probes", async () => {
+    vi.useFakeTimers();
+    try {
+      const { client, registry, link } = await fixture(1500, 512, vi.fn(), true);
+      const delivered = link.delivered;
+      await vi.advanceTimersByTimeAsync(12_000);
+      expect(client.supports("prp.core.resume.probes")).toBe(false);
+      expect(client.state).toBe("ready");
+      expect(link.probes).toBe(0);
+      expect(link.delivered).toBeGreaterThan(delivered);
+      registry.close();
+    } finally { vi.useRealTimers(); }
+  });
+
   it("reports the first interruption per attachment even when a listener throws", async () => {
     const listener = vi.fn(() => { throw new Error("observer"); });
     const { client, registry, carrier, cut } = await fixture(3000, 512, listener);
