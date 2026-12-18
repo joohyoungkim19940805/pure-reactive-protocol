@@ -115,7 +115,7 @@ class LogicalConnection implements TransportConnection {
   private closeReceipt?: { position: bigint; done: Deferred<void> };
   readonly recovery = {
     awaitCloseReceipt: () => {
-      if (this.stop.signal.aborted || this.confirmed === this.last) return Promise.resolve();
+      if (!this.wire || this.confirmed === this.last) return Promise.resolve();
       this.closeReceipt ??= { position: this.last, done: deferred<void>() };
       return this.closeReceipt.done.promise;
     },
@@ -223,6 +223,10 @@ class LogicalConnection implements TransportConnection {
     if (wire !== this.wire || this.stop.signal.aborted) return;
     this.wire = undefined;
     release(wire.connection);
+    if (this.closeReceipt) {
+      this.closeReceipt.done.resolve();
+      return;
+    }
     this.expiry = setTimeout(() => this.end(new ConnectionLostError("PRS1 recovery window expired.")), this.limits.windowMs);
     this.notify?.(true);
     if (this.dial) this.schedule(100);

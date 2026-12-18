@@ -77,7 +77,7 @@ For file upgrades, stop writers and back up the directory first. The new reader 
 
 ## TypeScript initiator
 
-On an explicit close, the initiator keeps the carrier open for the cumulative receipt covering CLOSE. Both the write and the receipt share the existing `closeTimeoutMs` deadline. Receipt allows immediate shutdown. A lost receipt or an unreachable server can still leave a checkpoint until expiry. Session close remains best effort.
+On an explicit close, the initiator keeps the carrier open for the cumulative receipt covering CLOSE. Both the write and the receipt share the existing `closeTimeoutMs` deadline. Receipt allows immediate shutdown. If the carrier ends during this wait the initiator finishes closing without redialing. A lost receipt or an unreachable server can still leave a checkpoint until expiry. Session close remains best effort.
 
 Automatic redial uses the carrier factory supplied to `ResumableTransport`. For a planned transfer, import `migrateSession` from `@byeolnaerim/pure-reactive-protocol/core` and call `await migrateSession(session, nextCarrier)` on a ready initiator. Pass a fresh, trusted physical carrier in the same recovery domain. The client sends its bearer token to that target and keeps using it for later reconnects. It never falls back to a new logical session if recovery fails.
 

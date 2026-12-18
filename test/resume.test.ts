@@ -71,6 +71,26 @@ describe("native PRS1", () => {
     }
   });
 
+  it("does not redial a carrier that ends while waiting for the final receipt", async () => {
+    const { client, registry, link, cut } = await fixture();
+    link.dropData = true;
+    const states: string[] = [];
+    client.onStateChange(state => states.push(state));
+    vi.useFakeTimers();
+    try {
+      const closing = client.close();
+      await vi.advanceTimersByTimeAsync(0);
+      await cut();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(client.state).toBe("closed");
+      expect(states).not.toContain("resuming");
+      await closing;
+    } finally {
+      registry.close();
+      vi.useRealTimers();
+    }
+  });
+
   it("moves one initiator to a new carrier and keeps it for later redials", async () => {
     const { client, server, carrier, registry, cut } = await fixture();
     const target = { id: "secondary", connect: vi.fn(carrier.connect) };
