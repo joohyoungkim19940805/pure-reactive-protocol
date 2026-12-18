@@ -604,7 +604,9 @@ class ReactiveSessionImpl implements ReactiveSession {
         }).catch(async () => {
           if (this.sessionState === "ready") await this.writeFrame({ kind: FrameKind.CLOSE, streamId: 0n }).catch(() => {});
         });
-        await Promise.race([sendClose, deadline]);
+        // A local write can finish while the carrier still buffers CLOSE.
+        const drain = sendClose.then(() => this.connection?.recovery?.awaitCloseReceipt?.());
+        await Promise.race([drain.catch(() => {}), deadline]);
       } finally {
         clearTimeout(timer);
       }

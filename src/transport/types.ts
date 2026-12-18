@@ -44,6 +44,8 @@ export interface TransportConnection {
   readonly recovery?: {
     listen(listener: (paused: boolean) => void): void;
     interrupt(): void;
+    /** Drain through the final PRS1 position before releasing a closing carrier. */
+    awaitCloseReceipt?(): Promise<void>;
     migrate?(carrier: ReactiveTransport): Promise<void>;
   };
   /** Diagnostic close event. The ordered lane is authoritative for draining protocol input. */

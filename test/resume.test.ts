@@ -38,6 +38,39 @@ async function fixture(windowMs = 1500, maxJournalFrames = 512) {
 }
 
 describe("native PRS1", () => {
+  it("finishes an acknowledged CLOSE without waiting for the timer", async () => {
+    const { client, registry } = await fixture();
+    vi.useFakeTimers();
+    try {
+      let closed = false;
+      void client.close().then(() => { closed = true; });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(closed).toBe(true);
+      expect(registry.size).toBe(0);
+    } finally {
+      registry.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the carrier open for the CLOSE receipt within the existing deadline", async () => {
+    const { client, registry, link } = await fixture();
+    link.dropData = true;
+    vi.useFakeTimers();
+    try {
+      let done = false;
+      const closing = client.close().then(() => { done = true; });
+      await vi.advanceTimersByTimeAsync(29);
+      expect(done).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      await closing;
+      expect(client.state).toBe("closed");
+    } finally {
+      registry.close();
+      vi.useRealTimers();
+    }
+  });
+
   it("moves one initiator to a new carrier and keeps it for later redials", async () => {
     const { client, server, carrier, registry, cut } = await fixture();
     const target = { id: "secondary", connect: vi.fn(carrier.connect) };

@@ -112,7 +112,13 @@ class LogicalConnection implements TransportConnection {
   private retry: ReturnType<typeof setTimeout> | undefined;
   private notify?: (paused: boolean) => void;
   private migration: Deferred<void> | undefined;
+  private closeReceipt?: { position: bigint; done: Deferred<void> };
   readonly recovery = {
+    awaitCloseReceipt: () => {
+      if (this.stop.signal.aborted || this.confirmed === this.last) return Promise.resolve();
+      this.closeReceipt ??= { position: this.last, done: deferred<void>() };
+      return this.closeReceipt.done.promise;
+    },
     migrate: (target: ReactiveTransport) => {
       if (!this.wire || !this.dial || this.migration || this.stop.signal.aborted)
         throw new ConnectionLostError("Cannot migrate an inactive PRS1 connection.");
@@ -162,6 +168,7 @@ class LogicalConnection implements TransportConnection {
       this.journalBytes -= entry.bytes.length;
       entry.written.resolve();
     }
+    if (this.closeReceipt && this.confirmed >= this.closeReceipt.position) this.closeReceipt.done.resolve();
   }
 
   private pump() {
@@ -271,6 +278,7 @@ class LogicalConnection implements TransportConnection {
   private end(error?: Error, event: TransportCloseEvent = {}) {
     if (this.stop.signal.aborted) return;
     this.stop.abort();
+    this.closeReceipt?.done.resolve();
     this.migration?.reject(error ?? new ConnectionLostError());
     this.migration = undefined;
     clearTimeout(this.expiry);
