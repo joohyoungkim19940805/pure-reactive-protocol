@@ -1248,6 +1248,7 @@ class ReactiveSessionImpl implements ReactiveSession {
   private startLiveness(): void {
     this.stopLiveness();
     let probePending = false;
+    let probedInboundAt = -1;
     const tick = (): void => {
       if (this.sessionState !== "ready") return;
       if (this.recovering) return this.scheduleLiveness(tick);
@@ -1261,7 +1262,9 @@ class ReactiveSessionImpl implements ReactiveSession {
         this.detach(new LivenessTimeoutError(`No inbound PRP frame was received for ${Math.floor(silentFor)}ms (timeout ${this.runtime.liveness.timeoutMs}ms).`));
         return;
       }
-      if (!probePending && silentFor >= this.runtime.liveness.intervalMs) {
+      // Reliable delivery already retransmits. Do not grow the journal during a stall.
+      if (!probePending && probedInboundAt !== this.lastInboundAt && silentFor >= this.runtime.liveness.intervalMs) {
+        probedInboundAt = this.lastInboundAt;
         probePending = true;
         const probe = this.nextProbeId;
         this.nextProbeId = probe >= MAX_U64 ? 1n : probe + 1n;

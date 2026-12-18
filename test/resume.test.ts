@@ -2,7 +2,7 @@ import { describe, expect, it, vi } from "vitest";
 import { connectWithRuntime, createRuntime, migrateSession } from "../src/core";
 import { createMemoryTransportPair, ResumableTransport, ResumeRegistry, type TransportConnection } from "../src/transport";
 
-async function fixture(windowMs = 1500, maxJournalFrames = 512) {
+async function fixture(windowMs = 1500, maxJournalFrames = 512, onInterruption = vi.fn()) {
   const registry = new ResumeRegistry({ windowMs }, 1);
   const runtime = createRuntime({ compactFrames: true, closeTimeoutMs: 30 });
   let server!: ReturnType<typeof connectWithRuntime>, current!: TransportConnection;
@@ -33,11 +33,24 @@ async function fixture(windowMs = 1500, maxJournalFrames = 512) {
       };
     }
   };
-  const client = await connectWithRuntime(new ResumableTransport(carrier, { windowMs, maxJournalFrames }), runtime, { origin: "initiator" });
+  const client = await connectWithRuntime(new ResumableTransport(carrier, { windowMs, maxJournalFrames, onInterruption }), runtime, { origin: "initiator" });
   return { client, server: await server, registry, link, carrier, cut: () => current.close() };
 }
 
 describe("native PRS1", () => {
+  it("reports the first interruption per attachment even when a listener throws", async () => {
+    const listener = vi.fn(() => { throw new Error("observer"); });
+    const { client, registry, carrier, cut } = await fixture(3000, 512, listener);
+    try {
+      await migrateSession(client, carrier);
+      await cut();
+      await vi.waitFor(() => expect(listener.mock.calls).toEqual([["migration"], ["read"]]));
+      await vi.waitFor(() => expect(client.state).toBe("ready"));
+    } finally {
+      await client.close();
+      registry.close();
+    }
+  });
   it("finishes an acknowledged CLOSE without waiting for the timer", async () => {
     const { client, registry } = await fixture();
     vi.useFakeTimers();

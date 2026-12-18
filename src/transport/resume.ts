@@ -4,7 +4,11 @@ import { DEFAULT_PROTOCOL_LIMITS } from "../core/limits";
 import { IncomingFrameQueue } from "./incoming";
 import { RELIABLE_ORDERED_LANE, type ReactiveTransport, type TransportConnection, type TransportLane, type TransportCloseEvent } from "./types";
 
+export type InterruptionReason = "liveness" | "read" | "write" | "migration";
+
 export interface ResumeOptions {
+  /** Reports the first event that interrupts the current attachment. */
+  readonly onInterruption?: (reason: InterruptionReason) => void;
   readonly windowMs?: number;
   readonly attemptTimeoutMs?: number;
   readonly maxJournalFrames?: number;
@@ -23,7 +27,7 @@ function resolve(options: ResumeOptions): Required<ResumeOptions> {
   for (const [key, value] of Object.entries(limits)) {
     if (!Number.isInteger(value) || value <= 0 || value > 0x7fffffff - 13) throw new RangeError("Invalid resume limit: " + key);
   }
-  return limits;
+  return { ...limits, onInterruption: options.onInterruption ?? (() => {}) };
 }
 
 const START = 1, ACCEPT = 2, RESUME = 3, OK = 4, REJECT = 5, DATA = 6, ACK = 7;
@@ -124,11 +128,11 @@ class LogicalConnection implements TransportConnection {
         throw new ConnectionLostError("Cannot migrate an inactive PRS1 connection.");
       const pending = this.migration = deferred<void>();
       this.dial = target;
-      this.lost(this.wire);
+      this.lost(this.wire, "migration");
       return pending.promise;
     },
     listen: (notify: (paused: boolean) => void) => { this.notify = notify; if (this.expiry !== undefined) notify(true); },
-    interrupt: () => { if (this.wire) this.lost(this.wire); }
+    interrupt: () => { if (this.wire) this.lost(this.wire, "liveness"); }
   };
 
   constructor(private readonly limits: Required<ResumeOptions>, private readonly token: Uint8Array,
@@ -190,7 +194,7 @@ class LogicalConnection implements TransportConnection {
       entry?.written.resolve();
       this.sending = false;
       this.pump();
-    }, () => this.lost(wire));
+    }, () => this.lost(wire, "write"));
   }
 
   private async read(wire: Wire) {
@@ -216,10 +220,10 @@ class LogicalConnection implements TransportConnection {
     } catch (error) {
       if (wire === this.wire && error instanceof ProtocolViolationError) { this.end(error); return; }
     }
-    this.lost(wire);
+    this.lost(wire, "read");
   }
 
-  private lost(wire: Wire) {
+  private lost(wire: Wire, reason: InterruptionReason) {
     if (wire !== this.wire || this.stop.signal.aborted) return;
     this.wire = undefined;
     release(wire.connection);
@@ -230,6 +234,7 @@ class LogicalConnection implements TransportConnection {
     this.expiry = setTimeout(() => this.end(new ConnectionLostError("PRS1 recovery window expired.")), this.limits.windowMs);
     this.notify?.(true);
     if (this.dial) this.schedule(100);
+    try { this.limits.onInterruption(reason); } catch { /* Diagnostics must not disrupt recovery. */ }
   }
 
   private schedule(delay: number) {
@@ -256,7 +261,7 @@ class LogicalConnection implements TransportConnection {
   async replace(wire: Wire, epoch: bigint, ack: bigint, signal: AbortSignal) {
     if (epoch <= this.epoch || this.stop.signal.aborted || ack < this.confirmed || ack > this.highestSent) throw new ProtocolViolationError("Rejected PRS1 resume.");
     this.epoch = epoch;
-    if (this.wire) this.lost(this.wire);
+    if (this.wire) this.lost(this.wire, "migration");
     await waitWithAbort(wire.lane.write(record(OK, epoch, this.received)), signal);
     if (epoch !== this.epoch) throw new ProtocolViolationError("Superseded PRS1 attachment.");
     this.bind(wire, ack);

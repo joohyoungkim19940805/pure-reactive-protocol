@@ -69,13 +69,19 @@ return store.initialize().thenApply(ignored ->
 
 Finish initialization before advertising readiness. The application owns the client or pool and must keep it alive through session shutdown. Use the same cluster, collection or schema, synchronized clocks and compatible limits on all instances. Expiry applies even before physical cleanup. Contending owners update the same live revision conditionally. A stale owner cannot retire the next revision. Database acknowledgement, failover and backup policies determine recovery after infrastructure loss.
 
-The registry uses asynchronous load and CAS. Legacy synchronous implementations run on bounded storage workers. An incoming ACK only prunes already committed outbound data. Adjacent ACKs share a flush scheduled for 5 ms later or the next write, whichever runs first. A receiver still commits before delivering or acknowledging a new DATA record. Idle renewals skip a tick when a recent write already refreshed the lease.
+The registry uses asynchronous load and CAS. Legacy synchronous implementations run on bounded storage workers. An incoming ACK only prunes already committed outbound data. ACKs covering application frames share a flush scheduled for 5 ms later or the next write, whichever runs first. An ACK covering only PING/PONG can fold into the next checkpoint or lease renewal. The original probe is still durable before transmission. A returning peer supplies the cumulative position again. A receiver still commits before delivering or acknowledging a new DATA record. Idle renewals skip a tick when a recent write already refreshed the lease.
 
 Stores implementing `ResumeStore.Incremental` atomically append ordered changes to a full image. Each change records current positions, changed or removed streams, and newly journaled frames. Restore applies cumulative receipts without replaying application callbacks. The writer starts a fresh base on transfer, after 32 deltas, or sooner to respect the byte budget. Other stores continue receiving full images.
 
 For file upgrades, stop writers and back up the directory first. The new reader accepts full PRJ1 records. Negative on-disk revisions now mark append records and require the new reader. Do not mix these writers with older binaries. Rollback requires a compatible backup.
 
+## Liveness under load
+
+One unanswered reliable probe is enough during a continuous period of silence. New inbound traffic rearms probing. Timeout checks continue while a write is pending. The timeout and recovery window remain independent.
+
 ## TypeScript initiator
+
+Pass `onInterruption` in `ResumeOptions` to observe the first event interrupting an attachment. Values are `liveness`, `read`, `write` and `migration`. A read ending may originate on the peer. Use server logs to identify its cause. Keep this callback lightweight. An observer exception cannot cancel automatic recovery.
 
 On an explicit close, the initiator keeps the carrier open for the cumulative receipt covering CLOSE. Both the write and the receipt share the existing `closeTimeoutMs` deadline. Receipt allows immediate shutdown. If the carrier ends during this wait the initiator finishes closing without redialing. A lost receipt or an unreachable server can still leave a checkpoint until expiry. Session close remains best effort.
 

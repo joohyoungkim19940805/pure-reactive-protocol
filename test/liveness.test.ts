@@ -36,6 +36,26 @@ const dropAfterWelcome = (delegate: ReactiveTransport, onPing?: () => Promise<vo
 });
 
 describe("PRP liveness", () => {
+  it("keeps one reliable probe outstanding until inbound traffic or the original timeout", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
+    try {
+      const [left, right] = createMemoryTransportPair();
+      const sent = vi.fn(async () => {});
+      const [client, server] = await Promise.all([
+        connectWithRuntime(dropAfterWelcome(left, sent), createRuntime({ liveness: { intervalMs: 10, timeoutMs: 50 } }), { origin: "initiator" }),
+        connectWithRuntime(right, createRuntime(), { origin: "acceptor" })
+      ]);
+      await vi.advanceTimersByTimeAsync(49);
+      expect(sent).toHaveBeenCalledOnce();
+      expect(client.state).toBe("ready");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(client.state).toBe("detached");
+      await server.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("expires a silent peer even while the first PING write is blocked", async () => {
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "performance"] });
     try {
