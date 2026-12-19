@@ -6,7 +6,7 @@ async function fixture(windowMs = 1500, maxJournalFrames = 512, onInterruption =
   const registry = new ResumeRegistry({ windowMs }, 1);
   const runtime = createRuntime({ compactFrames: true, closeTimeoutMs: 30, liveness: { intervalMs: 2000, timeoutMs: 8000 } });
   let server!: ReturnType<typeof connectWithRuntime>, current!: TransportConnection;
-  const link = { dropData: false, dropAck: false, probes: 0, blockProbes: false, badReply: false, offline: false, scope: "alice", delivered: 0, attempts: 0, calls: 0, gate: undefined as Promise<void> | undefined };
+  const link = { dropData: false, dropAck: false, probes: 0, blockProbes: false, badReply: false, offline: false, scope: "alice", delivered: 0, attempts: 0, calls: 0, attachGate: undefined as Promise<void> | undefined, gate: undefined as Promise<void> | undefined };
   const carrier = {
     id: "test",
     ...(reconnectScope ? { reconnectScope } : {}),
@@ -25,6 +25,7 @@ async function fixture(windowMs = 1500, maxJournalFrames = 512, onInterruption =
         async openLane() {
           const lane = await connection.openLane();
           return { ...lane, write: async (frame: Uint8Array) => {
+            if (frame[4] === 3 && link.attachGate) await link.attachGate;
             if (frame[4] === 8 || frame[4] === 9) {
               link.probes++;
               if (link.blockProbes) return new Promise<void>(() => {});
@@ -76,6 +77,43 @@ describe("native PRS1", () => {
       await vi.advanceTimersByTimeAsync(200);
       expect(queued.link.attempts).toBe(1);
       expect(shared.filter(s => s.client.state === "ready")).toHaveLength(9);
+    } finally {
+      sessions.forEach(s => s.registry.close());
+      vi.useRealTimers();
+    }
+  });
+
+  it("pipelines bounded attaches after a successful probe without starting more than three dials", async () => {
+    vi.useFakeTimers();
+    const sessions = await Promise.all(Array.from({ length: 12 }, () =>
+      fixture(1500, 512, vi.fn(), false, "pipelined")));
+    try {
+      let open!: () => void, attach!: () => void;
+      const dialGate = new Promise<void>(resolve => { open = resolve; });
+      const attachGate = new Promise<void>(resolve => { attach = resolve; });
+      for (const { link } of sessions) link.gate = dialGate;
+      await Promise.all(sessions.map(s => s.cut()));
+      await vi.advanceTimersByTimeAsync(200);
+      const first = sessions.filter(s => s.link.calls === 2);
+      expect(first).toHaveLength(1);
+      let release!: () => void;
+      const remaining = new Promise<void>(resolve => { release = resolve; });
+      for (const { link } of sessions) {
+        if (link.calls === 1) {
+          link.gate = remaining;
+          link.attachGate = attachGate;
+        }
+      }
+      open();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(sessions.filter(s => s.link.calls === 2)).toHaveLength(4);
+      release();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(sessions.filter(s => s.link.calls === 2)).toHaveLength(7);
+      expect(sessions.filter(s => s.client.state === "ready")).toHaveLength(1);
+      attach();
+      await vi.advanceTimersByTimeAsync(100);
+      expect(sessions.every(s => s.client.state === "ready")).toBe(true);
     } finally {
       sessions.forEach(s => s.registry.close());
       vi.useRealTimers();

@@ -106,19 +106,21 @@ async function handshake<T>(transport: ReactiveTransport, limits: Required<Resum
 
 // Per destination, per JS realm. Admission happens before starting the individual
 // handshake deadline. The session's recovery clock keeps running in the queue.
-type Attempt = { run: () => Promise<void>; signal: AbortSignal; cancel: () => void };
+type Dial = (connected: () => void) => Promise<void>;
+type Attempt = { run: Dial; signal: AbortSignal; cancel: () => void };
 const groups = new Map<string | ReactiveTransport, ReconnectGroup>();
 
 class ReconnectGroup {
   private readonly waiting = new Set<Attempt>();
   private active = 0;
+  private dialing = 0;
   private failures = 0;
   private healthy = false;
   private pause?: ReturnType<typeof setTimeout> | undefined;
 
   constructor(private readonly key: string | ReactiveTransport) {}
 
-  enqueue(signal: AbortSignal, run: () => Promise<void>) {
+  enqueue(signal: AbortSignal, run: Dial) {
     const cancel = () => {
       this.waiting.delete(entry);
       this.drain();
@@ -136,11 +138,19 @@ class ReconnectGroup {
       return;
     }
     for (const entry of this.waiting) {
-      if (this.active >= (this.healthy ? 3 : 1)) break;
+      // Bound physical handshakes separately from the wait for a durable RESUME_OK.
+      // An unreachable destination still gets just one end-to-end attempt.
+      if (this.dialing >= 3 || this.active >= (this.healthy ? 6 : 1)) break;
       this.waiting.delete(entry);
       entry.signal.removeEventListener("abort", entry.cancel);
       this.active++;
-      void entry.run().then(() => {
+      this.dialing++;
+      let connected = false;
+      void entry.run(() => {
+        connected = true;
+        this.dialing--;
+        this.drain();
+      }).then(() => {
         this.healthy = true;
         this.failures = 0;
       }, error => {
@@ -154,6 +164,7 @@ class ReconnectGroup {
           this.drain();
         }, 100 * 2 ** (this.failures - 1) * (0.75 + Math.random() * 0.5));
       }).finally(() => {
+        if (!connected) this.dialing--;
         this.active--;
         this.drain();
       });
@@ -161,7 +172,7 @@ class ReconnectGroup {
   }
 }
 
-function redial(transport: ReactiveTransport, signal: AbortSignal, run: () => Promise<void>) {
+function redial(transport: ReactiveTransport, signal: AbortSignal, run: Dial) {
   if (signal.aborted) return;
   const key = transport.reconnectScope ?? transport;
   let group = groups.get(key);
@@ -370,9 +381,10 @@ class LogicalConnection implements TransportConnection {
 
   private schedule(delay: number) {
     if (this.stop.signal.aborted) return;
-    this.retry = setTimeout(() => redial(this.dial!, this.stop.signal, () => {
+    this.retry = setTimeout(() => redial(this.dial!, this.stop.signal, connected => {
       const epoch = ++this.epoch;
       return handshake(this.dial!, this.limits, this.stop.signal, async (wire, signal) => {
+        connected();
         await waitWithAbort(wire.lane.write(record(RESUME, this.token, epoch, this.received)), signal);
         const reply = await first(wire, signal);
         if (reply[4] === REJECT) {
