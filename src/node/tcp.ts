@@ -23,6 +23,9 @@ const awaitSocket = (socket: Socket | TLSSocket, event: "connect" | "secureConne
 
 export class TcpTransport implements ReactiveTransport {
   readonly id = "tcp";
+  get reconnectScope(): string {
+    return (this.options.tls ? "tcp+tls:" : "tcp:") + this.options.host.toLowerCase() + ":" + this.options.port;
+  }
   constructor(private readonly options: TcpTransportOptions) {}
   async connect(signal?: AbortSignal): Promise<TransportConnection> {
     return new NodeDuplexTransport({

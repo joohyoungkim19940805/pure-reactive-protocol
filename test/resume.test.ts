@@ -2,14 +2,17 @@ import { describe, expect, it, vi } from "vitest";
 import { connectWithRuntime, createRuntime, migrateSession } from "../src/core";
 import { createMemoryTransportPair, ResumableTransport, ResumeRegistry, type TransportConnection } from "../src/transport";
 
-async function fixture(windowMs = 1500, maxJournalFrames = 512, onInterruption = vi.fn(), legacy = false) {
+async function fixture(windowMs = 1500, maxJournalFrames = 512, onInterruption = vi.fn(), legacy = false, reconnectScope?: string) {
   const registry = new ResumeRegistry({ windowMs }, 1);
   const runtime = createRuntime({ compactFrames: true, closeTimeoutMs: 30, liveness: { intervalMs: 2000, timeoutMs: 8000 } });
   let server!: ReturnType<typeof connectWithRuntime>, current!: TransportConnection;
-  const link = { dropData: false, dropAck: false, probes: 0, blockProbes: false, badReply: false, offline: false, scope: "alice", delivered: 0, attempts: 0 };
+  const link = { dropData: false, dropAck: false, probes: 0, blockProbes: false, badReply: false, offline: false, scope: "alice", delivered: 0, attempts: 0, calls: 0, gate: undefined as Promise<void> | undefined };
   const carrier = {
     id: "test",
+    ...(reconnectScope ? { reconnectScope } : {}),
     async connect() {
+      link.calls++;
+      if (link.gate) await link.gate;
       if (link.offline) throw new Error("offline");
       link.attempts++;
       const [left, right] = createMemoryTransportPair();
@@ -52,6 +55,53 @@ async function fixture(windowMs = 1500, maxJournalFrames = 512, onInterruption =
 }
 
 describe("native PRS1", () => {
+  it("shares admission across carriers without delaying other destinations or reviving expired links", async () => {
+    vi.useFakeTimers();
+    const sessions = await Promise.all(Array.from({ length: 11 }, (_, i) =>
+      fixture(1500, 512, vi.fn(), false, i < 10 ? "shared" : "independent")));
+    try {
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      const shared = sessions.slice(0, 10);
+      for (const { link } of shared) link.gate = gate;
+      await Promise.all(sessions.map(s => s.cut()));
+      await vi.advanceTimersByTimeAsync(200);
+      expect(shared.filter(s => s.link.calls === 2)).toHaveLength(1);
+      expect(sessions[10]!.client.state).toBe("ready");
+      const queued = shared.find(s => s.link.calls === 1)!;
+      const closing = queued.client.close();
+      await vi.advanceTimersByTimeAsync(50);
+      await closing;
+      release();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(queued.link.attempts).toBe(1);
+      expect(shared.filter(s => s.client.state === "ready")).toHaveLength(9);
+    } finally {
+      sessions.forEach(s => s.registry.close());
+      vi.useRealTimers();
+    }
+  });
+
+  it("backs off an offline destination and keeps the original recovery deadline", async () => {
+    vi.useFakeTimers();
+    const sessions = await Promise.all(Array.from({ length: 20 }, () =>
+      fixture(1500, 512, vi.fn(), false, "offline")));
+    try {
+      for (const { link } of sessions) link.offline = true;
+      await Promise.all(sessions.map(s => s.cut()));
+      await vi.advanceTimersByTimeAsync(1600);
+      const attempts = () => sessions.reduce((n, s) => n + s.link.calls - 1, 0);
+      const atExpiry = attempts();
+      expect(atExpiry).toBeGreaterThan(0);
+      expect(atExpiry).toBeLessThan(10);
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(attempts()).toBe(atExpiry);
+    } finally {
+      sessions.forEach(s => s.registry.close());
+      vi.useRealTimers();
+    }
+  });
+
   it("pauses a full input queue and discards a waiting DATA on reattachment", async () => {
     const registry = new ResumeRegistry();
     const [peer, acceptor] = createMemoryTransportPair();

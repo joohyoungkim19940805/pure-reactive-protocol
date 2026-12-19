@@ -63,6 +63,8 @@ export interface TransportConnection {
 
 export interface ReactiveTransport {
   readonly id: string;
+  /** Transports with the same scope share PRS1 redial admission. Defaults to this instance. */
+  readonly reconnectScope?: string;
   connect(signal?: AbortSignal): Promise<TransportConnection>;
 }
 

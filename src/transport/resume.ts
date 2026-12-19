@@ -104,6 +104,71 @@ async function handshake<T>(transport: ReactiveTransport, limits: Required<Resum
   }
 }
 
+// Per destination, per JS realm. Admission happens before starting the individual
+// handshake deadline. The session's recovery clock keeps running in the queue.
+type Attempt = { run: () => Promise<void>; signal: AbortSignal; cancel: () => void };
+const groups = new Map<string | ReactiveTransport, ReconnectGroup>();
+
+class ReconnectGroup {
+  private readonly waiting = new Set<Attempt>();
+  private active = 0;
+  private failures = 0;
+  private healthy = false;
+  private pause?: ReturnType<typeof setTimeout> | undefined;
+
+  constructor(private readonly key: string | ReactiveTransport) {}
+
+  enqueue(signal: AbortSignal, run: () => Promise<void>) {
+    const cancel = () => {
+      this.waiting.delete(entry);
+      this.drain();
+    };
+    const entry = { run, signal, cancel };
+    this.waiting.add(entry);
+    signal.addEventListener("abort", cancel, { once: true });
+    this.drain();
+  }
+
+  private drain() {
+    if (this.pause !== undefined) return;
+    if (!this.active && !this.waiting.size) {
+      groups.delete(this.key);
+      return;
+    }
+    for (const entry of this.waiting) {
+      if (this.active >= (this.healthy ? 3 : 1)) break;
+      this.waiting.delete(entry);
+      entry.signal.removeEventListener("abort", entry.cancel);
+      this.active++;
+      void entry.run().then(() => {
+        this.healthy = true;
+        this.failures = 0;
+      }, error => {
+        if (entry.signal.aborted || error instanceof ProtocolViolationError) return;
+        // A fast failure must not immediately admit the entire backlog.
+        this.healthy = false;
+        this.failures = Math.min(this.failures + 1, 5);
+        if (this.pause !== undefined) return;
+        this.pause = setTimeout(() => {
+          this.pause = undefined;
+          this.drain();
+        }, 100 * 2 ** (this.failures - 1) * (0.75 + Math.random() * 0.5));
+      }).finally(() => {
+        this.active--;
+        this.drain();
+      });
+    }
+  }
+}
+
+function redial(transport: ReactiveTransport, signal: AbortSignal, run: () => Promise<void>) {
+  if (signal.aborted) return;
+  const key = transport.reconnectScope ?? transport;
+  let group = groups.get(key);
+  if (!group) groups.set(key, group = new ReconnectGroup(key));
+  group.enqueue(signal, run);
+}
+
 class LogicalConnection implements TransportConnection {
   readonly description = { id: "prp-resume", traits: ["reliable", "ordered"] };
   private readonly terminal = deferred<TransportCloseEvent>();
@@ -305,9 +370,9 @@ class LogicalConnection implements TransportConnection {
 
   private schedule(delay: number) {
     if (this.stop.signal.aborted) return;
-    this.retry = setTimeout(() => {
+    this.retry = setTimeout(() => redial(this.dial!, this.stop.signal, () => {
       const epoch = ++this.epoch;
-      void handshake(this.dial!, this.limits, this.stop.signal, async (wire, signal) => {
+      return handshake(this.dial!, this.limits, this.stop.signal, async (wire, signal) => {
         await waitWithAbort(wire.lane.write(record(RESUME, this.token, epoch, this.received)), signal);
         const reply = await first(wire, signal);
         if (reply[4] === REJECT) {
@@ -320,8 +385,9 @@ class LogicalConnection implements TransportConnection {
       }).catch(error => {
         if (error instanceof ProtocolViolationError) this.end(error);
         else this.schedule(Math.min(2000, delay * 2));
+        throw error;
       });
-    }, delay * (0.75 + Math.random() * 0.5));
+    }), delay * (0.75 + Math.random() * 0.5));
   }
 
   async replace(wire: Wire, epoch: bigint, ack: bigint, signal: AbortSignal) {

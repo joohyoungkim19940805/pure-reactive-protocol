@@ -82,7 +82,9 @@ export class NodeDuplexTransport implements ReactiveTransport {
           close: async (reason) => {
             if (didClose) return;
             didClose = true;
-            stream.end();
+            // end() queues FIN behind a stalled write, leaving the old socket alive.
+            if (stream.writableLength) stream.destroy();
+            else stream.end();
             await Promise.resolve(closeHook?.(reason)).catch(() => {});
           }
         };

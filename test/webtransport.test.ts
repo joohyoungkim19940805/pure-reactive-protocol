@@ -14,6 +14,39 @@ import { BEST_EFFORT_UNORDERED_LANE, RELIABLE_ORDERED_LANE } from "../src/transp
 import { encodeLengthPrefixedFrame, LengthPrefixedFrameDecoder } from "../src/transport/framing";
 import { WebTransportTransport } from "../src/transport/webtransport";
 
+it("closes the physical endpoint even when the Web Streams sink never completes a write", async () => {
+  const started = deferred<void>();
+  const close = vi.fn();
+  const connection = await ByteStreamTransport.from({
+    readable: new ReadableStream<Uint8Array>(),
+    writable: new WritableStream<Uint8Array>({ write() {
+      started.resolve();
+      return new Promise<void>(() => {});
+    } }),
+    close
+  }, { id: "blocked" }).connect();
+  const lane = await connection.openLane();
+  const write = expect(lane.write(Uint8Array.of(1))).rejects.toThrow("stalled");
+  await started.promise;
+  await connection.close(undefined, "stalled");
+  await write;
+  expect(close).toHaveBeenCalledExactlyOnceWith("stalled");
+  expect(await connection.closed).toEqual({ reason: "stalled" });
+});
+
+it.each([NodeDuplexTransport, RSocketNodeDuplexTransport])("disposes a blocked $name writer before the peer drains", async Transport => {
+  const stream = new PassThrough({ highWaterMark: 1 });
+  const connection = await Transport.from(stream, { id: "blocked" }).connect();
+  const lane = await connection.openLane();
+  stream.pause();
+  const write = lane.write(new Uint8Array(1024)).catch(() => {});
+  expect(stream.writableLength).toBeGreaterThan(0);
+  await connection.close();
+  expect(stream.destroyed).toBe(true);
+  await connection.closed;
+  void write;
+});
+
 class MockWebTransport {
   static last: MockWebTransport | undefined;
   readonly ready = Promise.resolve();

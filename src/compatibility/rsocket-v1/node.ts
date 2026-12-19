@@ -83,7 +83,11 @@ export class RSocketNodeDuplexTransport implements ReactiveTransport {
             stream.write(encodeRSocketLengthPrefixedFrame(frame), (error?: Error | null) => error ? reject(error) : resolve());
           }),
           close: async (reason) => {
-            if (didClose) return; didClose = true; stream.end();
+            if (didClose) return;
+            didClose = true;
+            // end() queues FIN behind a stalled write, leaving the old socket alive.
+            if (stream.writableLength) stream.destroy();
+            else stream.end();
             await Promise.resolve(closeHook?.(reason)).catch(() => {});
           }
         };

@@ -1,4 +1,4 @@
-import { deferred } from "../core/async-queue";
+import { deferred, waitWithAbort } from "../core/async-queue";
 import { DEFAULT_PROTOCOL_LIMITS } from "../core/limits";
 import { encodeLengthPrefixedFrame, LengthPrefixedFrameDecoder } from "./framing";
 import { IncomingFrameQueue } from "./incoming";
@@ -34,13 +34,22 @@ export class ByteStreamTransport implements ReactiveTransport {
     const reader = endpoint.readable.getReader();
     const writer = endpoint.writable.getWriter();
     const closed = deferred<TransportCloseEvent>();
+    const shutdown = new AbortController();
+    let writes = 0;
     let laneClaimed = false;
     let didClose = false;
     let readStarted = false;
     let incoming: IncomingFrameQueue | undefined;
 
     const closeEndpoint = async (reason?: string): Promise<void> => {
-      await Promise.resolve(endpoint.close?.(reason)).catch(() => {});
+      await Promise.resolve().then(() => endpoint.close?.(reason)).catch(() => {});
+    };
+
+    const stopBlockedWriter = (reason?: string) => {
+      shutdown.abort(new Error(reason ?? "Byte stream closed"));
+      // A sink can defer both abort and close until its outstanding write settles.
+      void writer.abort(shutdown.signal.reason).catch(() => {});
+      void closeEndpoint(reason);
     };
 
     const startReadLoop = (maxFrameBytes = DEFAULT_PROTOCOL_LIMITS.maxFrameBytes): IncomingFrameQueue => {
@@ -61,8 +70,13 @@ export class ByteStreamTransport implements ReactiveTransport {
         } catch (error) {
           incoming!.end(error);
           closed.resolve({ error });
-          await Promise.resolve().then(() => writer.abort(error)).catch(() => {});
-          await closeEndpoint("stream-error");
+          if (didClose) return;
+          didClose = true;
+          if (writes) stopBlockedWriter("stream-error");
+          else {
+            await writer.abort(error).catch(() => {});
+            await closeEndpoint("stream-error");
+          }
         } finally {
           try { reader.releaseLock(); } catch { /* already released */ }
         }
@@ -87,11 +101,22 @@ export class ByteStreamTransport implements ReactiveTransport {
         lane = {
           id: `${description.id}:0`,
           incoming: queue,
-          write: async (frame) => writer.write(encodeLengthPrefixedFrame(frame)),
+          write: async frame => {
+            if (didClose) throw new Error("Byte stream closed");
+            writes++;
+            try { await waitWithAbort(writer.write(encodeLengthPrefixedFrame(frame)), shutdown.signal); }
+            finally { writes--; }
+          },
           close: async (reason) => {
             if (didClose) return;
             didClose = true;
             queue.end(undefined, true);
+            if (writes) {
+              void reader.cancel(reason).catch(() => {});
+              stopBlockedWriter(reason);
+              closed.resolve(reason === undefined ? {} : { reason });
+              return;
+            }
             await Promise.resolve().then(() => reader.cancel(reason)).catch(() => {});
             await writer.close().catch(() => {});
             await closeEndpoint(reason);

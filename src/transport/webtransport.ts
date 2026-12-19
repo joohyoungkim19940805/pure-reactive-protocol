@@ -31,6 +31,10 @@ const isBestEffortUnordered = (requirements: LaneRequirements): boolean =>
  */
 export class WebTransportTransport implements ReactiveTransport {
   readonly id = "webtransport";
+  get reconnectScope(): string {
+    try { return this.id + ":" + new URL(this.url, globalThis.location?.href).origin; }
+    catch { return this.id; }
+  }
   constructor(private readonly url: string, private readonly options: WebTransportTransportOptions = {}) {}
 
   async connect(signal?: AbortSignal): Promise<TransportConnection> {

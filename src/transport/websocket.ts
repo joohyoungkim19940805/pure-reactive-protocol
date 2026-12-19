@@ -19,6 +19,10 @@ const closeReason = (reason?: string): string | undefined => {
 
 export class WebSocketTransport implements ReactiveTransport {
   readonly id = "websocket";
+  get reconnectScope(): string {
+    try { return this.id + ":" + new URL(this.url, globalThis.location?.href).origin; }
+    catch { return this.id; }
+  }
   constructor(private readonly url: string, private readonly options: WebSocketTransportOptions = {}) {}
 
   async connect(signal?: AbortSignal): Promise<TransportConnection> {

@@ -22,6 +22,7 @@ const awaitSession = (session: ClientHttp2Session, signal?: AbortSignal): Promis
 
 export class Http2Transport implements ReactiveTransport {
   readonly id = "http2";
+  get reconnectScope(): string { return this.id + ":" + new URL(this.options.authority).origin; }
   constructor(private readonly options: Http2TransportOptions) {}
   async connect(signal?: AbortSignal): Promise<TransportConnection> {
     const session = connect(this.options.authority, this.options.connectOptions);

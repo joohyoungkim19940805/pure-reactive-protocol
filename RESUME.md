@@ -4,6 +4,12 @@ Recovery is opt-in at both ends. Use a dedicated endpoint over authenticated, co
 
 After the PRS1 preface the peers exchange normal PRP/1 HELLO and WELCOME and must negotiate `prp.core.resume` v1. Reattachment skips HELLO and WELCOME. On the same live instance it reuses the same PRP session, stream IDs, demand, cancellation, fragmentation buffers, half-close state and application subscriptions. While the public state is `resuming`, the existing logical writer can wait for recovery. Application timeouts and cancellation still apply. Explicit close terminates recovery. Ordinary transports, native datagrams and the RSocket compatibility wire do not acquire this behavior.
 
+## Reconnect admission
+
+Automatic reattachment uses a FIFO per destination within one client process or JavaScript realm. The first retry tests reachability. Once a PRS1 handshake succeeds, up to three attempts can run concurrently. A failed dial adds a shared randomized delay (100 ms doubling to 1.6 s, with 25% jitter) and restricts new attempts to one until success. A session still has its own retry jitter, expiry and journal limits. Time in the queue consumes the recovery window. The individual handshake clock starts on admission. Initial connections are unaffected.
+
+Built-in TCP and WebSocket clients group by destination. The TypeScript WebTransport and HTTP/2 clients group by origin. Reuse a custom carrier instance or provide a stable `reconnectScope` across instances targeting the same destination. Keep credentials out of this key. Different processes and browser realms do not share a queue. Size capacity for the aggregate arrival rate and include failed handshakes and replay in your retention budget. An expired session remains terminal.
+
 ## Wire format
 
 Each record occupies one message on a reliable ordered lane. A byte stream retains the carrier's usual length prefix. The first five bytes are ASCII `PRS1` followed by a one-byte kind. Positions and epochs are unsigned big-endian eight-byte integers in 0..2^63-1. Tokens are 32 cryptographically random bytes assigned by the server.
