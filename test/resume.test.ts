@@ -52,6 +52,110 @@ async function fixture(windowMs = 1500, maxJournalFrames = 512, onInterruption =
 }
 
 describe("native PRS1", () => {
+  it("pauses a full input queue and discards a waiting DATA on reattachment", async () => {
+    const registry = new ResumeRegistry();
+    const [peer, acceptor] = createMemoryTransportPair();
+    const accept = registry.accept(acceptor, "alice");
+    const raw = await (await peer.connect()).openLane();
+    const replies = raw.incoming[Symbol.asyncIterator]();
+    await raw.write(Uint8Array.of(80, 82, 83, 49, 1));
+    const link = await (await accept)!.connect();
+    const token = (await replies.next()).value.slice(5);
+    const lane = await link.openLane();
+    const input = lane.incoming[Symbol.asyncIterator]();
+    const data = (i: number, value = i) => Uint8Array.of(80, 82, 83, 49, 6, 0, 0, 0, 0, 0, 0, 0, i, value);
+    for (let i = 1; i <= 64; i++) {
+      await raw.write(data(i));
+      expect((await replies.next()).value[12]).toBe(i);
+    }
+    await raw.write(data(65, 99));
+    await new Promise(resolve => setTimeout(resolve, 10));
+    expect(registry.size).toBe(1);
+    const [other, next] = createMemoryTransportPair();
+    const replace = registry.accept(next, "alice");
+    const resumed = await (await other.connect()).openLane();
+    const response = resumed.incoming[Symbol.asyncIterator]();
+    await resumed.write(Uint8Array.of(80, 82, 83, 49, 3, ...token, 0, 0, 0, 0, 0, 0, 0, 1, ...new Uint8Array(8)));
+    await replace;
+    expect((await response.next()).value[20]).toBe(64);
+    await resumed.write(data(65));
+    await resumed.write(data(66));
+    for (let i = 1; i <= 66; i++) expect((await input.next()).value[0]).toBe(i);
+    let last = 64;
+    while (last < 66) last = (await response.next()).value[12];
+    expect(last).toBe(66);
+    registry.close();
+  });
+
+  it("waits for byte capacity even below 64 frames and never acknowledges the blocked DATA", async () => {
+    const registry = new ResumeRegistry({ maxFrameBytes: 32768 });
+    try {
+      const [peer, acceptor] = createMemoryTransportPair();
+      const accept = registry.accept(acceptor, "alice");
+      const raw = await (await peer.connect()).openLane();
+      const responses = raw.incoming[Symbol.asyncIterator]();
+      await raw.write(Uint8Array.of(80, 82, 83, 49, 1));
+      const link = await (await accept)!.connect();
+      await responses.next();
+      const input = (await link.openLane()).incoming[Symbol.asyncIterator]();
+      for (let i = 1; i <= 3; i++) {
+        const data = new Uint8Array(32768 + 13);
+        data.set([80, 82, 83, 49, 6, 0, 0, 0, 0, 0, 0, 0, i, i]);
+        await raw.write(data);
+        if (i < 3) expect((await responses.next()).value[12]).toBe(i);
+      }
+      const ack = vi.fn();
+      const pending = responses.next().then(item => ack(item.value[12]));
+      await new Promise(resolve => setTimeout(resolve, 10));
+      expect(ack).not.toHaveBeenCalled();
+      expect((await input.next()).value[0]).toBe(1);
+      await pending;
+      expect(ack).toHaveBeenCalledExactlyOnceWith(3);
+      expect((await input.next()).value[0]).toBe(2);
+      expect((await input.next()).value[0]).toBe(3);
+    } finally { registry.close(); }
+  });
+
+  it.each([true, false])("detects a one-way loss with continuing inbound DATA (blocked write %s)", async blocked => {
+    vi.useFakeTimers();
+    const registry = new ResumeRegistry();
+    try {
+      const [peer, acceptor] = createMemoryTransportPair();
+      let lost = false;
+      const accept = registry.accept({ ...acceptor, async connect() {
+        const c = await acceptor.connect();
+        return { ...c, async openLane() {
+          const lane = await c.openLane();
+          return { ...lane, write: async (bytes: Uint8Array) => {
+            if (!lost) return lane.write(bytes);
+            if (blocked) await new Promise<void>(() => {});
+          } };
+        } };
+      } }, "alice");
+      const raw = await (await peer.connect()).openLane();
+      await raw.write(Uint8Array.of(80, 82, 83, 49, 1));
+      const c = await (await accept)!.connect();
+      const changes = vi.fn();
+      c.recovery!.listen(changes);
+      const probes = c.recovery!.probes!;
+      probes.enable();
+      lost = true;
+      for (let i = 1; i <= 5; i++) {
+        await raw.write(Uint8Array.of(80, 82, 83, 49, 6, 0, 0, 0, 0, 0, 0, 0, i, i));
+        await vi.advanceTimersByTimeAsync(0);
+        probes.check(2000, 8000);
+        if (i < 5) {
+          expect(changes).not.toHaveBeenCalled();
+          await vi.advanceTimersByTimeAsync(2000);
+        }
+      }
+      expect(changes).toHaveBeenCalledExactlyOnceWith(true);
+    } finally {
+      registry.close();
+      vi.useRealTimers();
+    }
+  });
+
   it("keeps attachment probes out of the journal even when receipts stop", async () => {
     vi.useFakeTimers();
     try {

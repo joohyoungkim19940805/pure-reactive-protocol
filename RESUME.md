@@ -24,6 +24,10 @@ Peers that negotiate `prp.core.resume.probes` v1 in HELLO and WELCOME use these 
 
 PROBE and REPLY share the ordered physical writer but have no DATA position, PRP sequence, ACK or checkpoint. Receiving a probe or its matching reply demonstrates transport activity only. Neither a live attachment nor an ACK commits an application transaction. Storage waits do not pause the peer timer or extend RPC deadlines. A saturated carrier or exhausted bounded receive window can still prevent control delivery. Ordinary records still wait for durable state before delivery or transmission.
 
+Both directions must progress. DATA and valid probe traffic refresh the inbound timer. A matching REPLY or an advancing cumulative ACK confirms the return path. A duplicate ACK never confirms new progress. Idle time in either direction triggers a probe. Missing progress in either direction or a pending physical write exceeding the configured timeout interrupts the attachment, even while inbound DATA continues. Only the time inside the physical writer counts toward its deadline. Waiting for a local checkpoint does not start a write timer.
+
+At the logical input limit (64 records, also subject to the TypeScript byte budget), the receiver stops admitting DATA. A waiting record consumes no position and receives no ACK. Draining the queue allows ordered admission to resume. On replacement the old waiting record is discarded and the sender replays from the last admitted position. Probes cannot overtake DATA already blocking an ordered read. A sustained stall can therefore trigger recovery, which still uses the original bounded journal, deadline and session identity.
+
 Each direction assigns positions starting at one, including bootstrap, PING and terminal frames. A receiver admits only its next position to the bounded logical input queue. It acknowledges the highest contiguous admitted position. ACKs do not acknowledge other ACKs. Receipt confirms acceptance into the live session. It gives no guarantee that an application transaction committed.
 
 Each writer retains the exact encoded bytes until cumulative receipt. An ACK cannot move backwards or exceed the highest attempted send. The initiator increments its epoch on every reattachment attempt. The acceptor validates the scope, token, epoch and peer position before replacing the old wire. In-flight callbacks from an older wire cannot advance the current cursor. Each sender restarts at the peer's reported position plus one. Missing ACKs alone do not cause duplicate callback delivery. A new application request is never synthesized.
@@ -83,7 +87,7 @@ For file upgrades, stop writers and back up the directory first. The new reader 
 
 ## Liveness under load
 
-One unanswered reliable probe is enough during a continuous period of silence. New inbound traffic rearms probing. Timeout checks continue while a write is pending. The timeout and recovery window remain independent.
+Only one unanswered probe is outstanding per direction. A matching reply rearms probing. Timeout checks continue while a write is pending. The timeout and recovery window remain independent.
 
 ## TypeScript initiator
 

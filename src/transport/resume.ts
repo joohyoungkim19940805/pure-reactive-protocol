@@ -62,6 +62,9 @@ type Wire = {
   lane: TransportLane;
   input: AsyncIterator<Uint8Array>;
   lastInbound: number;
+  lastConfirmed: number;
+  writingSince?: number | undefined;
+  waiting?: AbortController | undefined;
   outstanding?: bigint | undefined;
   probe?: Uint8Array | undefined;
   reply?: Uint8Array | undefined;
@@ -91,7 +94,7 @@ async function handshake<T>(transport: ReactiveTransport, limits: Required<Resum
     void opening.then(c => { if (timeout.signal.aborted) release(c); }, () => {});
     connection = await waitWithAbort(opening, timeout.signal);
     const lane = await waitWithAbort(connection.openLane({ ...RELIABLE_ORDERED_LANE, maxFrameBytes: Math.max(53, limits.maxFrameBytes + 13) }), timeout.signal);
-    return await handle({ connection, lane, input: lane.incoming[Symbol.asyncIterator](), lastInbound: performance.now() }, timeout.signal);
+    return await handle({ connection, lane, input: lane.incoming[Symbol.asyncIterator](), lastInbound: 0, lastConfirmed: 0 }, timeout.signal);
   } catch (error) {
     if (connection) release(connection);
     throw error;
@@ -129,13 +132,19 @@ class LogicalConnection implements TransportConnection {
   private nextProbe = 1n;
   readonly recovery = {
     probes: {
-      enable: () => { this.probesEnabled = true; },
+      enable: () => {
+        this.probesEnabled = true;
+        if (this.wire) this.wire.lastInbound = this.wire.lastConfirmed = performance.now();
+      },
       check: (intervalMs: number, timeoutMs: number) => {
         const wire = this.wire;
         if (!wire || !this.probesEnabled) return;
-        const silent = performance.now() - wire.lastInbound;
-        if (silent >= timeoutMs) this.lost(wire, "liveness");
-        else if (silent >= intervalMs && !wire.outstanding) {
+        // Inbound DATA alone says nothing about the return path.
+        const now = performance.now();
+        const idle = now - Math.min(wire.lastInbound, wire.lastConfirmed);
+        if (idle >= timeoutMs || (wire.writingSince !== undefined && now - wire.writingSince >= timeoutMs))
+          this.lost(wire, "liveness");
+        else if (idle >= intervalMs && !wire.outstanding) {
           wire.outstanding = this.nextProbe;
           this.nextProbe = this.nextProbe === maxPosition ? 1n : this.nextProbe + 1n;
           wire.probe = record(PROBE, wire.outstanding);
@@ -208,6 +217,7 @@ class LogicalConnection implements TransportConnection {
     const entry = control || (this.ackPending && !this.lastWasAck) ? undefined : this.journal.get(this.cursor + 1n);
     if (!control && !entry && !this.ackPending) return;
     this.sending = true;
+    wire.writingSince = performance.now();
     if (wire.reply) wire.reply = undefined;
     else if (wire.probe) wire.probe = undefined;
     else {
@@ -222,6 +232,7 @@ class LogicalConnection implements TransportConnection {
       if (wire === this.wire) return wire.lane.write(bytes);
     }).then(() => {
       if (wire !== this.wire) return;
+      wire.writingSince = undefined;
       entry?.written.resolve();
       this.sending = false;
       this.pump();
@@ -246,17 +257,26 @@ class LogicalConnection implements TransportConnection {
           } else {
             if (wire.outstanding !== id || wire.probe) throw new ProtocolViolationError("Unexpected PRS1 reply.");
             wire.outstanding = undefined;
+            wire.lastConfirmed = performance.now();
           }
           wire.lastInbound = performance.now();
         } else if (bytes[4] === ACK) {
           check(bytes, ACK, 13);
+          const before = this.confirmed;
           this.acknowledge(position(bytes, 5));
+          if (this.confirmed > before) wire.lastConfirmed = performance.now();
         } else {
           check(bytes, DATA, bytes.length);
           if (bytes.length <= 13 || bytes.length > this.limits.maxFrameBytes + 13 || position(bytes, 5) !== this.received + 1n)
             throw new ProtocolViolationError("Invalid PRS1 delivery sequence.");
           wire.lastInbound = performance.now();
-          this.incoming.pushOrThrow(bytes.slice(13));
+          const frame = bytes.slice(13);
+          // Keep the position replayable until this exact attachment admits it.
+          while (!this.incoming.tryPush(frame)) {
+            wire.waiting ??= new AbortController();
+            await this.incoming.waitForSpace(wire.waiting.signal);
+            if (wire !== this.wire) return;
+          }
           this.received++;
           this.ackPending = true;
           this.pump();
@@ -271,6 +291,7 @@ class LogicalConnection implements TransportConnection {
   private lost(wire: Wire, reason: InterruptionReason) {
     if (wire !== this.wire || this.stop.signal.aborted) return;
     this.wire = undefined;
+    wire.waiting?.abort();
     release(wire.connection);
     if (this.closeReceipt) {
       this.closeReceipt.done.resolve();
@@ -316,7 +337,7 @@ class LogicalConnection implements TransportConnection {
     this.stop.signal.throwIfAborted();
     this.acknowledge(ack);
     this.cursor = ack;
-    wire.lastInbound = performance.now();
+    wire.lastInbound = wire.lastConfirmed = performance.now();
     this.wire = wire;
     this.sending = this.ackPending = this.lastWasAck = false;
     clearTimeout(this.expiry);

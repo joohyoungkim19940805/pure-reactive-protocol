@@ -1,4 +1,4 @@
-import { deferred, type Deferred } from "../core/async-queue";
+import { deferred, waitWithAbort, type Deferred } from "../core/async-queue";
 import { ProtocolViolationError } from "../core/errors";
 import { DEFAULT_PROTOCOL_LIMITS } from "../core/limits";
 
@@ -62,9 +62,7 @@ export class IncomingFrameQueue implements AsyncIterable<Uint8Array> {
       return;
     }
     while (!this.hasSpace(value.byteLength)) {
-      const space = deferred<void>();
-      this.spaceWaiters.push(space);
-      await space.promise;
+      await this.waitForSpace();
       this.assertOpen();
       // A consumer may have started waiting while this producer was suspended.
       const resumedWaiter = this.waiters.shift();
@@ -75,6 +73,18 @@ export class IncomingFrameQueue implements AsyncIterable<Uint8Array> {
     }
     this.values.push(value);
     this.bufferedBytesValue += value.byteLength;
+  }
+
+  /** Retry admission after a dequeue. A replaced attachment must release its waiter. */
+  async waitForSpace(signal?: AbortSignal): Promise<void> {
+    this.assertOpen();
+    const space = deferred<void>();
+    this.spaceWaiters.push(space);
+    try { await waitWithAbort(space.promise, signal); }
+    finally {
+      const index = this.spaceWaiters.indexOf(space);
+      if (index >= 0) this.spaceWaiters.splice(index, 1);
+    }
   }
 
   end(error?: unknown, discardValues = false): void {
