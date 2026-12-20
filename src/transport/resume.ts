@@ -64,6 +64,7 @@ type Wire = {
   lastInbound: number;
   lastConfirmed: number;
   writingSince?: number | undefined;
+  writer?: { scope: string; until: number; wake: WakeWriter };
   waiting?: AbortController | undefined;
   outstanding?: bigint | undefined;
   probe?: Uint8Array | undefined;
@@ -118,11 +119,28 @@ class ReconnectGroup {
   private healthy = false;
   private pause?: ReturnType<typeof setTimeout> | undefined;
 
-  constructor(private readonly key: string | ReactiveTransport) {}
+  constructor(private readonly key: string | ReactiveTransport, burstDelay: number) {
+    // A wave of WebTransport interruptions usually shares one unreachable
+    // path. Let it settle before the first probe spends a handshake attempt.
+    if (burstDelay > 500) {
+      const probe = () => {
+        this.pause = undefined;
+        this.drain();
+      };
+      this.pause = setTimeout(() => {
+        if (this.waiting.size < 2) probe();
+        else this.pause = setTimeout(probe, burstDelay * (0.9 + Math.random() * 0.1) - 500);
+      }, 500);
+    }
+  }
 
   enqueue(signal: AbortSignal, run: Dial) {
     const cancel = () => {
       this.waiting.delete(entry);
+      if (!this.waiting.size && !this.active && !this.failures) {
+        clearTimeout(this.pause);
+        this.pause = undefined;
+      }
       this.drain();
     };
     const entry = { run, signal, cancel };
@@ -172,12 +190,49 @@ class ReconnectGroup {
   }
 }
 
-function redial(transport: ReactiveTransport, signal: AbortSignal, run: Dial) {
+function redial(transport: ReactiveTransport, signal: AbortSignal, burstDelay: number, run: Dial) {
   if (signal.aborted) return;
   const key = transport.reconnectScope ?? transport;
   let group = groups.get(key);
-  if (!group) groups.set(key, group = new ReconnectGroup(key));
+  if (!group) groups.set(key, group = new ReconnectGroup(key, burstDelay));
   group.enqueue(signal, run);
+}
+
+// Shape only a synchronized wave across independent, recently recovered
+// WebTransport connections. The journal keeps ownership of every queued DATA.
+type WakeWriter = () => void;
+const writersPerTurn = 16, writerTurnMs = 24;
+const writers = new Map<string, { active: Set<WakeWriter>; waiting: Set<WakeWriter> }>();
+
+function admitWriter(scope: string, wake: WakeWriter) {
+  let group = writers.get(scope);
+  if (!group) {
+    const active = new Set<WakeWriter>(), waiting = new Set<WakeWriter>();
+    group = { active, waiting };
+    writers.set(scope, group);
+    const tick = () => {
+      active.clear();
+      if (!waiting.size) {
+        writers.delete(scope);
+        return;
+      }
+      for (const next of waiting) {
+        waiting.delete(next);
+        active.add(next);
+        next();
+        if (active.size >= writersPerTurn) break;
+      }
+      setTimeout(tick, writerTurnMs);
+    };
+    setTimeout(tick, writerTurnMs);
+  }
+  if (group.active.has(wake)) return true;
+  if (group.active.size < writersPerTurn) {
+    group.active.add(wake);
+    return true;
+  }
+  group.waiting.add(wake);
+  return false;
 }
 
 class LogicalConnection implements TransportConnection {
@@ -290,7 +345,10 @@ class LogicalConnection implements TransportConnection {
     if (!wire || this.sending) return;
     // Control records share the physical writer, never a journal position.
     const control = wire.reply ?? wire.probe;
-    const entry = control || (this.ackPending && !this.lastWasAck) ? undefined : this.journal.get(this.cursor + 1n);
+    let entry = control || (this.ackPending && !this.lastWasAck) ? undefined : this.journal.get(this.cursor + 1n);
+    const writer = wire.writer;
+    if (entry && writer && writer.until > performance.now() && !admitWriter(writer.scope, writer.wake))
+      entry = undefined;
     if (!control && !entry && !this.ackPending) return;
     this.sending = true;
     wire.writingSince = performance.now();
@@ -366,6 +424,7 @@ class LogicalConnection implements TransportConnection {
 
   private lost(wire: Wire, reason: InterruptionReason) {
     if (wire !== this.wire || this.stop.signal.aborted) return;
+    if (wire.writer) writers.get(wire.writer.scope)?.waiting.delete(wire.writer.wake);
     this.wire = undefined;
     wire.waiting?.abort();
     release(wire.connection);
@@ -375,13 +434,17 @@ class LogicalConnection implements TransportConnection {
     }
     this.expiry = setTimeout(() => this.end(new ConnectionLostError("PRS1 recovery window expired.")), this.limits.windowMs);
     this.notify?.(true);
-    if (this.dial) this.schedule(100);
+    if (this.dial) {
+      const burstDelay = reason !== "migration" && this.dial.id === "webtransport"
+        ? Math.min(this.limits.attemptTimeoutMs, this.limits.windowMs / 6) : 0;
+      this.schedule(100, burstDelay);
+    }
     try { this.limits.onInterruption(reason); } catch { /* Diagnostics must not disrupt recovery. */ }
   }
 
-  private schedule(delay: number) {
+  private schedule(delay: number, burstDelay = 0) {
     if (this.stop.signal.aborted) return;
-    this.retry = setTimeout(() => redial(this.dial!, this.stop.signal, connected => {
+    this.retry = setTimeout(() => redial(this.dial!, this.stop.signal, burstDelay, connected => {
       const epoch = ++this.epoch;
       return handshake(this.dial!, this.limits, this.stop.signal, async (wire, signal) => {
         connected();
@@ -416,6 +479,10 @@ class LogicalConnection implements TransportConnection {
     this.acknowledge(ack);
     this.cursor = ack;
     wire.lastInbound = wire.lastConfirmed = performance.now();
+    if (this.expiry !== undefined && this.dial?.id === "webtransport") {
+      const scope = this.dial.reconnectScope;
+      if (scope) wire.writer = { scope, until: performance.now() + this.limits.windowMs, wake: () => this.pump() };
+    }
     this.wire = wire;
     this.sending = this.ackPending = this.lastWasAck = false;
     clearTimeout(this.expiry);
@@ -432,6 +499,8 @@ class LogicalConnection implements TransportConnection {
   private end(error?: Error, event: TransportCloseEvent = {}) {
     if (this.stop.signal.aborted) return;
     this.stop.abort();
+    const writer = this.wire?.writer;
+    if (writer) writers.get(writer.scope)?.waiting.delete(writer.wake);
     this.closeReceipt?.done.resolve();
     this.migration?.reject(error ?? new ConnectionLostError());
     this.migration = undefined;

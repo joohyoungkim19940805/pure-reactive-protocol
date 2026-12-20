@@ -279,6 +279,34 @@ describe.each([
     expect(close).toHaveBeenCalledTimes(3);
   });
 
+  it("does not launch a doomed second handshake after a slow failure under a shared deadline", async () => {
+    vi.useFakeTimers();
+    try {
+      const failed = deferred<void>();
+      const close = vi.fn();
+      const opening = vi.fn(() => failed.promise);
+      class SlowFailure extends MockWebTransport {
+        override readonly ready = opening();
+        override close = close;
+      }
+      const transport = new Transport("https://localhost/", {
+        webTransportCtor: SlowFailure as unknown as typeof WebTransport, handshakeRetries: 2
+      });
+      const controller = new AbortController();
+      const timeout = new Error("outer PRS1 deadline");
+      const result = expect(transport.connect(controller.signal)).rejects.toBe(timeout);
+      setTimeout(() => controller.abort(timeout), 5000);
+      await vi.advanceTimersByTimeAsync(4000);
+      failed.reject(new DOMException("slow handshake", "WebTransportError"));
+      await vi.advanceTimersByTimeAsync(5000);
+      await result;
+      expect(opening).toHaveBeenCalledTimes(1);
+      expect(close).toHaveBeenCalledTimes(1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("cancels the backoff without creating another carrier", async () => {
     const closed = deferred<void>();
     const close = vi.fn(() => closed.resolve());

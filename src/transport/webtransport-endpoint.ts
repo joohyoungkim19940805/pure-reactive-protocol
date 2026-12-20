@@ -17,6 +17,7 @@ export async function connectWebTransport(url: string, options: WebTransportEndp
   if (retries !== 0 && retries !== 1 && retries !== 2) throw new RangeError("Invalid WebTransport handshake retry count.");
   for (let attempt = 0; ; attempt++) {
     signal?.throwIfAborted();
+    const started = performance.now();
     const transport = new WebTransportCtor(url, options.options);
     void transport.closed.catch(() => {});
     try {
@@ -29,7 +30,11 @@ export async function connectWebTransport(url: string, options: WebTransportEndp
       if (attempt >= retries || !(error instanceof Error) || error.name !== "WebTransportError") throw error;
       let timer: ReturnType<typeof setTimeout> | undefined;
       try {
-        const delay = (75 + Math.random() * 50) * 2 ** attempt;
+        // A slow handshake can consume most of the outer PRS1 attempt. Back off
+        // before creating another carrier that the caller may immediately abort.
+        const elapsed = performance.now() - started;
+        const backoff = Math.max(100 * 2 ** attempt, Math.min(2000, elapsed / 2));
+        const delay = backoff * (0.75 + Math.random() * 0.5);
         await waitWithAbort(new Promise<void>(resolve => { timer = setTimeout(resolve, delay); }), signal);
       } finally {
         clearTimeout(timer);

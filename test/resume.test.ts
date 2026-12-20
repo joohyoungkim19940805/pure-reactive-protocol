@@ -120,6 +120,73 @@ describe("native PRS1", () => {
     }
   });
 
+  it("coalesces a WebTransport outage while letting isolated origins and cancellations progress", async () => {
+    vi.useFakeTimers();
+    const registry = new ResumeRegistry();
+    const links: TransportConnection[] = [];
+    try {
+      const dial = (reconnectScope: string) => vi.fn(async () => {
+        const [peer, acceptor] = createMemoryTransportPair();
+        void registry.accept(acceptor, reconnectScope);
+        return peer.connect();
+      });
+      const shared = dial("shared"), other = dial("other");
+      for (const connect of [shared, shared, shared, shared, other]) {
+        const reconnectScope = connect === other ? "other" : "shared";
+        links.push(await new ResumableTransport({ id: "webtransport", reconnectScope, connect }).connect());
+      }
+      for (const link of links) link.recovery!.interrupt();
+      await vi.advanceTimersByTimeAsync(700);
+      expect(other).toHaveBeenCalledTimes(2);
+      expect(shared).toHaveBeenCalledTimes(4);
+      await links[0]!.close();
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(shared).toHaveBeenCalledTimes(7);
+    } finally {
+      for (const link of links) await link.close();
+      registry.close();
+      vi.useRealTimers();
+    }
+  });
+
+  it("paces only recovered WebTransport DATA and can cancel a waiting writer", async () => {
+    vi.useFakeTimers();
+    const registry = new ResumeRegistry();
+    const links: TransportConnection[] = [];
+    try {
+      for (let i = 0; i < 18; i++) {
+        const carrier = {
+          id: "webtransport", reconnectScope: "burst",
+          async connect() {
+            const [peer, acceptor] = createMemoryTransportPair();
+            void registry.accept(acceptor, "alice");
+            return peer.connect();
+          }
+        };
+        links.push(await new ResumableTransport(carrier).connect());
+      }
+      const lanes = await Promise.all(links.map(link => link.openLane()));
+      const data = Uint8Array.of(1);
+      await Promise.all(lanes.map(lane => lane.write(data)));
+      links.forEach(link => link.recovery!.interrupt());
+      await vi.advanceTimersByTimeAsync(5500);
+      let written = 0;
+      const writes = lanes.map(lane => lane.write(data).then(() => { written++; }));
+      const cancelled = expect(writes.pop()).rejects.toThrow();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(written).toBe(16);
+      await links.at(-1)!.close();
+      await cancelled;
+      await vi.advanceTimersByTimeAsync(24);
+      await Promise.all(writes);
+      expect(written).toBe(17);
+    } finally {
+      for (const link of links) await link.close();
+      registry.close();
+      vi.useRealTimers();
+    }
+  });
+
   it("backs off an offline destination and keeps the original recovery deadline", async () => {
     vi.useFakeTimers();
     const sessions = await Promise.all(Array.from({ length: 20 }, () =>
