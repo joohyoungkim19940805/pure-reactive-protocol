@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
+import { deferred } from "../src/core/async-queue";
 import { decodeFrame } from "../src/core/codec";
 import { FrameKind } from "../src/core/frame";
 import { createRuntime } from "../src/core/runtime";
@@ -121,6 +122,36 @@ describe("PRP liveness", () => {
     await new Promise((resolve) => setTimeout(resolve, 90));
     expect(client.state).toBe("detached");
     await server.close().catch(() => {});
+  });
+
+  it.each([true, false])("preserves reliable write ordering on detach (carrier already settled: %s)", async settled => {
+    const [left, right] = createMemoryTransportPair();
+    const connection = await left.connect();
+    const lane = await connection.openLane();
+    const transport = { ...left, connect: async () => ({ ...connection, openLane: async () => lane }) };
+    const [client, server] = await Promise.all([
+      connectWithRuntime(transport, createRuntime({ datagrams: false }), { origin: "initiator" }),
+      connectWithRuntime(right, createRuntime({ datagrams: false }), { origin: "acceptor" })
+    ]);
+    const started = deferred<void>();
+    const blocked = deferred<void>();
+    const write = vi.spyOn(lane, "write").mockImplementationOnce(() => {
+      started.resolve();
+      return blocked.promise;
+    });
+    const send = client.signal();
+    const active = settled
+      ? expect(send).resolves.toBeUndefined()
+      : expect(send).rejects.toMatchObject({ code: "CONNECTION_LOST" });
+    await started.promise;
+    const queued = expect(client.signal()).rejects.toMatchObject({ code: "CONNECTION_LOST" });
+    await connection.close();
+    if (settled) blocked.resolve();
+    await Promise.all([active, queued]);
+    if (!settled) blocked.reject(new Error("late carrier failure"));
+    expect(write).toHaveBeenCalledOnce();
+    expect(client.state).toBe("detached");
+    await server.close();
   });
 
   it("finishes a local close when a preceding carrier write never settles", async () => {

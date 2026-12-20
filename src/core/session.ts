@@ -351,6 +351,8 @@ class ReactiveSessionImpl implements ReactiveSession {
   private expectedIncomingSequence = 1n;
   private readonly writeAbort = new AbortController();
   private closing?: Promise<void>;
+  // writeTail serializes reliable writes. Datagram writes can overlap and use writeAbort.
+  private rejectActiveWrite: ((reason: unknown) => void) | undefined;
   private writeTail: Promise<void> = Promise.resolve();
   private openTail: Promise<void> = Promise.resolve();
   private sessionState: SessionState = "idle";
@@ -745,7 +747,8 @@ class ReactiveSessionImpl implements ReactiveSession {
   }
 
   private async writeFrameNow(frame: Omit<ProtocolFrame, "sequence">): Promise<void> {
-    if (!this.lane) throw new ConnectionLostError("No physical lane is attached to the session.");
+    const lane = this.lane;
+    if (!lane) throw new ConnectionLostError("No physical lane is attached to the session.");
     if (this.outgoingSequence > MAX_U64) {
       const error = new PureReactiveProtocolError("Peer sequence space is exhausted for this attachment.", "SEQUENCE_EXHAUSTED");
       this.detach(error);
@@ -758,7 +761,10 @@ class ReactiveSessionImpl implements ReactiveSession {
       ? encodeCompactFrame(complete, this.outboundLimits)
       : encodeFrame(complete, bootstrapFrame ? BOOTSTRAP_PROTOCOL_LIMITS : this.outboundLimits);
     try {
-      await waitWithAbort(this.lane.write(encoded), this.writeAbort.signal);
+      await new Promise<void>((resolve, reject) => {
+        this.rejectActiveWrite = reject;
+        lane.write(encoded).then(resolve, reject);
+      });
       this.outgoingSequence += 1n;
     } catch (cause) {
       const error = cause instanceof PureReactiveProtocolError
@@ -766,6 +772,8 @@ class ReactiveSessionImpl implements ReactiveSession {
         : cause instanceof Error ? new ConnectionLostError(cause.message, { cause }) : new ConnectionLostError();
       this.detach(error);
       throw error;
+    } finally {
+      this.rejectActiveWrite = undefined;
     }
   }
 
@@ -1306,6 +1314,13 @@ class ReactiveSessionImpl implements ReactiveSession {
     }).catch(() => {});
   }
 
+  private abortWrites(failure: PureReactiveProtocolError): void {
+    const reject = this.rejectActiveWrite;
+    // Let a carrier completion already queued before the abort settle the write first.
+    if (reject) queueMicrotask(() => reject(failure));
+    this.writeAbort.abort(failure);
+  }
+
   private async finishClosed(reason: string): Promise<void> {
     if (this.sessionState === "closed") return;
     this.stopLiveness();
@@ -1323,7 +1338,7 @@ class ReactiveSessionImpl implements ReactiveSession {
     this.remoteMaxInboundDatagramBytes = 0;
     this.connection = undefined;
     this.transition("closed");
-    this.writeAbort.abort(failure);
+    this.abortWrites(failure);
     void Promise.resolve(lane?.close(reason)).catch(() => {});
     void Promise.resolve(datagramLane?.close(reason)).catch(() => {});
     void Promise.resolve(connection?.close(undefined, reason)).catch(() => {});
@@ -1350,7 +1365,7 @@ class ReactiveSessionImpl implements ReactiveSession {
     this.remoteMaxInboundDatagramBytes = 0;
     this.connection = undefined;
     this.transition("detached");
-    this.writeAbort.abort(failure);
+    this.abortWrites(failure);
     void this.disposeExtensions();
     void Promise.resolve(lane?.close("detached")).catch(() => {});
     void Promise.resolve(datagramLane?.close("detached")).catch(() => {});
