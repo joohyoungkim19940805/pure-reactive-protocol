@@ -1,4 +1,5 @@
-import { AsyncQueue, deferred, waitWithAbort, type Deferred } from "../../core/async-queue";
+import { AsyncQueue, deferred, type Deferred } from "../../core/async-queue";
+import { ReliableWrites } from "../../core/reliable-writes";
 import { attribute, bytes, strictText, type ProtocolAttribute } from "../../core/attributes";
 import { CapabilitySet, type CapabilityDescriptor, type NegotiatedCapability } from "../../core/capabilities";
 import {
@@ -353,7 +354,7 @@ export class RSocketCompatibilitySession implements ReactiveSession {
   private nextLogicalStreamId = 0;
   private nextWireStreamId = 0;
   private highestRemoteStreamId = 0;
-  private writeTail: Promise<void> = Promise.resolve();
+  private readonly writes = new ReliableWrites();
   private startTail: Promise<void> = Promise.resolve();
   private ready = deferred<void>();
   private setup: RSocketSetupFields | undefined;
@@ -363,7 +364,6 @@ export class RSocketCompatibilitySession implements ReactiveSession {
   private inFlightReassemblyBytes = 0;
   private inFlightFragmentCount = 0;
   private closedByPeer = false;
-  private readonly writeAbort = new AbortController();
   private closing?: Promise<void>;
 
   readonly [SESSION_INTEGRATION]: SessionIntegration = {
@@ -970,29 +970,27 @@ export class RSocketCompatibilitySession implements ReactiveSession {
     if (fragmentable && payloadSize(frame) > this.options.maxItemBytes) {
       return Promise.reject(new PureReactiveProtocolError(`RSocket logical payload exceeds ${this.options.maxItemBytes} bytes.`, "ITEM_TOO_LARGE"));
     }
-    const operation = this.writeTail.then(async () => {
+    return this.writes.enqueue(async () => {
       for (const fragment of fragmentFrame(frame, this.options.maxFrameBytes)) await this.writeNow(fragment);
     });
-    this.writeTail = operation.catch(() => {});
-    return operation;
   }
 
   private write(frame: RSocketFrame): Promise<void> {
-    const operation = this.writeTail.then(() => this.writeNow(frame));
-    this.writeTail = operation.catch(() => {});
-    return operation;
+    return this.writes.enqueue(() => this.writeNow(frame));
   }
 
   private async writeNow(frame: RSocketFrame): Promise<void> {
     if (!this.lane) throw new ConnectionLostError("RSocket transport lane is unavailable.");
     const encoded = encodeRSocketFrame(frame);
     if (encoded.byteLength > this.options.maxFrameBytes) throw new PureReactiveProtocolError(`RSocket frame exceeds configured ${this.options.maxFrameBytes} bytes.`, "RSOCKET_FRAME_TOO_LARGE");
-    try { await waitWithAbort(this.lane.write(encoded), this.writeAbort.signal); }
+    try { await this.writes.write(this.lane, encoded); }
     catch (cause) {
-      if (this.writeAbort.signal.aborted) throw this.writeAbort.signal.reason;
+      if (this.writes.reason) throw this.writes.reason;
       const error = cause instanceof Error ? new ConnectionLostError(cause.message, { cause }) : new ConnectionLostError();
       this.detach(error);
       throw error;
+    } finally {
+      this.writes.settled();
     }
   }
 
@@ -1073,7 +1071,7 @@ export class RSocketCompatibilitySession implements ReactiveSession {
     const lane = this.lane; const connection = this.connection;
     this.lane = undefined; this.connection = undefined;
     this.transition("closed");
-    this.writeAbort.abort(error);
+    this.writes.abort(error);
     void Promise.resolve(lane?.close(reason)).catch(() => {});
     void Promise.resolve(connection?.close(undefined, reason)).catch(() => {});
   }
@@ -1093,7 +1091,7 @@ export class RSocketCompatibilitySession implements ReactiveSession {
     const lane = this.lane; const connection = this.connection;
     this.lane = undefined; this.connection = undefined;
     this.transition("detached");
-    this.writeAbort.abort(failure);
+    this.writes.abort(failure);
     void Promise.resolve(lane?.close("detached")).catch(() => {});
     void Promise.resolve(connection?.close(undefined, "detached")).catch(() => {});
   }

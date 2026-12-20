@@ -1,4 +1,5 @@
 import { AsyncQueue, deferred, waitWithAbort, type Deferred } from "./async-queue";
+import { ReliableWrites } from "./reliable-writes";
 import { attribute, attributeTextStrict, attributesById, firstAttribute, strictText, type ProtocolAttribute } from "./attributes";
 import {
   CapabilitySet,
@@ -351,9 +352,7 @@ class ReactiveSessionImpl implements ReactiveSession {
   private expectedIncomingSequence = 1n;
   private readonly writeAbort = new AbortController();
   private closing?: Promise<void>;
-  // writeTail serializes reliable writes. Datagram writes can overlap and use writeAbort.
-  private rejectActiveWrite: ((reason: unknown) => void) | undefined;
-  private writeTail: Promise<void> = Promise.resolve();
+  private readonly writes = new ReliableWrites();
   private openTail: Promise<void> = Promise.resolve();
   private sessionState: SessionState = "idle";
   private logicalSessionId = randomId();
@@ -428,7 +427,6 @@ class ReactiveSessionImpl implements ReactiveSession {
     this.lastInboundAt = performance.now();
     this.nextProbeId = 1n;
     this.stopLiveness();
-    this.writeTail = Promise.resolve();
     this.openTail = Promise.resolve();
     this.ready = deferred<void>();
     void this.ready.promise.catch(() => {});
@@ -712,7 +710,7 @@ class ReactiveSessionImpl implements ReactiveSession {
     frameCount: number,
     frameAt: (index: number) => Omit<ProtocolFrame, "sequence">
   ): Promise<void> {
-    const operation = this.writeTail.then(async () => {
+    return this.writes.enqueue(async () => {
       if (!Number.isSafeInteger(frameCount) || frameCount <= 0) throw new RangeError("Fragment frame count must be a positive safe integer.");
       if (this.outgoingSequence + BigInt(frameCount) - 1n > MAX_U64) {
         const error = new PureReactiveProtocolError("Peer sequence space is exhausted for this attachment.", "SEQUENCE_EXHAUSTED");
@@ -724,26 +722,10 @@ class ReactiveSessionImpl implements ReactiveSession {
         await this.writeFrameNow(frameAt(index));
       }
     });
-    this.writeTail = operation.catch(() => {});
-    return operation;
   }
 
   private writeFrame(frame: Omit<ProtocolFrame, "sequence">): Promise<void> {
-    return this.writeFrames([frame]);
-  }
-
-  private writeFrames(frames: readonly Omit<ProtocolFrame, "sequence">[]): Promise<void> {
-    const operation = this.writeTail.then(async () => {
-      if (frames.length === 0) return;
-      if (this.outgoingSequence + BigInt(frames.length) - 1n > MAX_U64) {
-        const error = new PureReactiveProtocolError("Peer sequence space is exhausted for this attachment.", "SEQUENCE_EXHAUSTED");
-        this.detach(error);
-        throw error;
-      }
-      for (const frame of frames) await this.writeFrameNow(frame);
-    });
-    this.writeTail = operation.catch(() => {});
-    return operation;
+    return this.writes.enqueue(() => this.writeFrameNow(frame));
   }
 
   private async writeFrameNow(frame: Omit<ProtocolFrame, "sequence">): Promise<void> {
@@ -761,11 +743,8 @@ class ReactiveSessionImpl implements ReactiveSession {
       ? encodeCompactFrame(complete, this.outboundLimits)
       : encodeFrame(complete, bootstrapFrame ? BOOTSTRAP_PROTOCOL_LIMITS : this.outboundLimits);
     try {
-      await new Promise<void>((resolve, reject) => {
-        this.rejectActiveWrite = reject;
-        lane.write(encoded).then(resolve, reject);
-      });
-      this.outgoingSequence += 1n;
+      await this.writes.write(lane, encoded);
+      if (!this.writes.reason) this.outgoingSequence += 1n;
     } catch (cause) {
       const error = cause instanceof PureReactiveProtocolError
         ? cause
@@ -773,7 +752,7 @@ class ReactiveSessionImpl implements ReactiveSession {
       this.detach(error);
       throw error;
     } finally {
-      this.rejectActiveWrite = undefined;
+      this.writes.settled();
     }
   }
 
@@ -1315,9 +1294,7 @@ class ReactiveSessionImpl implements ReactiveSession {
   }
 
   private abortWrites(failure: PureReactiveProtocolError): void {
-    const reject = this.rejectActiveWrite;
-    // Let a carrier completion already queued before the abort settle the write first.
-    if (reject) queueMicrotask(() => reject(failure));
+    this.writes.abort(failure);
     this.writeAbort.abort(failure);
   }
 
