@@ -2,7 +2,9 @@
 
 Pure Reactive Protocol (PRP) is a transport-independent reactive protocol/runtime for browsers and Node.js.
 
-The package is currently `0.0.1-alpha`; the native wire protocol is **PRP/1**. Package and wire versions are intentionally independent.
+Install the [latest npm release](https://www.npmjs.com/package/@byeolnaerim/pure-reactive-protocol) with `npm install @byeolnaerim/pure-reactive-protocol@latest`. Node.js consumers need Node 22.4 or later. The optional `/rxjs` entry point requires RxJS `>=7.8 <9`.
+
+The [interoperability lab](https://github.com/joohyoungkim19940805/prp-lab) pairs TypeScript `0.0.2` with [Java](https://github.com/joohyoungkim19940805/pure-reactive-protocol-java) `com.byeolnaerim:pure-reactive-protocol:0.0.1`. The native wire protocol is **PRP/1**. Package and wire versions are independent.
 
 For [PRP/1 recovery](RESUME.md), import `ResumableTransport` and
 `ResumeRegistry` from `@byeolnaerim/pure-reactive-protocol/transport`.
